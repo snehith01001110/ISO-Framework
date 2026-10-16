@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use assert_matches::assert_matches;
+#[cfg(target_os = "macos")]
+use iso_code::state;
 use iso_code::{Config, CreateOptions, DeleteOptions, GcOptions, Manager, WorktreeError};
 
 use common::{commit_file, create_test_repo, run_git};
@@ -328,6 +330,77 @@ fn regression_qa_r_008_aggregate_disk_cap_enforced() {
     );
     assert_matches!(result, Err(WorktreeError::AggregateDiskLimitExceeded));
     assert!(!repo.path().join("over-cap-wt").exists());
+}
+
+/// QA-R-011 — macOS Finder metadata
+/// Contract: `.DS_Store` files are OS-generated metadata, not user work. A
+/// normal delete must remove root and nested `.DS_Store` files before the dirty
+/// guard and before `git worktree remove`.
+#[cfg(target_os = "macos")]
+#[test]
+fn regression_qa_r_011_delete_ignores_root_and_nested_ds_store_files() {
+    let repo = create_test_repo();
+    let mgr = Manager::new(repo.path(), Config::default()).unwrap();
+
+    let wt_path = repo.path().join("ds-store-delete-wt");
+    let (handle, _) = mgr
+        .create("ds-store-delete", &wt_path, CreateOptions::default())
+        .unwrap();
+
+    let nested = wt_path.join("src/deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(wt_path.join(".DS_Store"), b"finder").unwrap();
+    std::fs::write(nested.join(".DS_Store"), b"finder").unwrap();
+
+    mgr.delete(&handle, DeleteOptions::default()).unwrap();
+
+    assert!(
+        !wt_path.exists(),
+        "worktree with only .DS_Store metadata must be deleted"
+    );
+}
+
+/// QA-R-012 — macOS Finder metadata during GC
+/// Contract: `gc()` applies the same `.DS_Store` cleanup before removing an
+/// aged worktree, including nested Finder metadata files.
+#[cfg(target_os = "macos")]
+#[test]
+fn regression_qa_r_012_gc_removes_nested_ds_store_before_worktree_remove() {
+    let repo = create_test_repo();
+    let mgr = Manager::new(repo.path(), Config::default()).unwrap();
+
+    let wt_path = repo.path().join("ds-store-gc-wt");
+    let (handle, _) = mgr
+        .create("ds-store-gc", &wt_path, CreateOptions::default())
+        .unwrap();
+
+    let nested = wt_path.join("src/deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join(".DS_Store"), b"finder").unwrap();
+
+    state::with_state(mgr.repo_root(), None, |s| {
+        let entry = s.active_worktrees.get_mut(&handle.branch).unwrap();
+        entry.created_at = chrono::Utc::now() - chrono::Duration::days(30);
+        entry.creator_pid = 99_999_999;
+        Ok(())
+    })
+    .unwrap();
+
+    let canon_wt = dunce::canonicalize(&wt_path).unwrap();
+    let mut options = GcOptions::default();
+    options.dry_run = false;
+    options.force = true;
+    let report = mgr.gc(options).unwrap();
+
+    let was_removed = report
+        .removed
+        .iter()
+        .any(|p| dunce::canonicalize(p).unwrap_or_else(|_| p.clone()) == canon_wt);
+    assert!(was_removed, "expected gc removal report, got {report:?}");
+    assert!(
+        !wt_path.exists(),
+        "gc must delete worktree with nested .DS_Store metadata"
+    );
 }
 
 /// QA-R-009 — claude-squad#260

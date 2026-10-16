@@ -500,6 +500,7 @@ pub(crate) fn check_no_uncommitted_changes(path: &Path) -> Result<(), WorktreeEr
     let files: Vec<String> = stdout
         .lines()
         .filter(|l| !l.is_empty())
+        .filter(|l| !is_ignorable_macos_metadata_status(l))
         .map(|l| l.to_string())
         .collect();
 
@@ -508,6 +509,18 @@ pub(crate) fn check_no_uncommitted_changes(path: &Path) -> Result<(), WorktreeEr
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_ignorable_macos_metadata_status(line: &str) -> bool {
+    let path = line.get(3..).unwrap_or(line).trim();
+    path.split(" -> ")
+        .any(|p| p == ".DS_Store" || p.ends_with("/.DS_Store"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_ignorable_macos_metadata_status(_line: &str) -> bool {
+    false
 }
 
 /// Detect the primary branch name.
@@ -758,6 +771,18 @@ mod tests {
             result.unwrap_err(),
             WorktreeError::NestedWorktree { .. }
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_ds_store_status_is_ignorable_metadata() {
+        assert!(is_ignorable_macos_metadata_status("?? .DS_Store"));
+        assert!(is_ignorable_macos_metadata_status("?? src/.DS_Store"));
+        assert!(is_ignorable_macos_metadata_status(
+            "R  old/.DS_Store -> src/.DS_Store"
+        ));
+        assert!(!is_ignorable_macos_metadata_status("?? src/app.rs"));
+        assert!(!is_ignorable_macos_metadata_status(" M Cargo.toml"));
     }
 
     /// QA-G-008: bare-repo detection returns Ok(false) for a normal repo.

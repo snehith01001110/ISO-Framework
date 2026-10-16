@@ -4,6 +4,8 @@ use crate::adapter::{EcosystemAdapter, EnvVars, SetupContext};
 use crate::error::WorktreeError;
 use crate::git;
 use crate::guards;
+#[cfg(target_os = "macos")]
+use crate::platform;
 use crate::ports;
 use crate::state::{self, ActiveWorktreeEntry};
 use crate::types::{
@@ -29,6 +31,19 @@ fn is_pid_alive(_pid: u32) -> bool {
 fn calculate_dir_size(path: &Path) -> u64 {
     util::dir_size_skipping_git([path].iter().copied())
 }
+
+#[cfg(target_os = "macos")]
+fn remove_ds_store_files_before_git_remove(path: &Path) {
+    if let Err(e) = platform::remove_ds_store_files(path) {
+        eprintln!(
+            "[iso-code] WARNING: failed to remove .DS_Store files before git worktree remove ({}): {e}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn remove_ds_store_files_before_git_remove(_path: &Path) {}
 
 /// Core worktree lifecycle manager. Entry point for all iso-code operations.
 ///
@@ -726,22 +741,27 @@ impl Manager {
         // Step 1: Not deleting CWD
         guards::check_not_cwd(&handle.path)?;
 
-        // Step 2: Uncommitted changes check
+        // Step 2: Remove macOS Finder metadata before the dirty-worktree guard.
+        // `.DS_Store` is OS-generated, not user work, and would otherwise make
+        // `git status --porcelain` block a normal delete.
+        remove_ds_store_files_before_git_remove(&handle.path);
+
+        // Step 3: Uncommitted changes check
         if !options.force_dirty {
             guards::check_no_uncommitted_changes(&handle.path)?;
         }
 
-        // Step 3: Five-step unmerged commit check (skipped if force)
+        // Step 4: Five-step unmerged commit check (skipped if force)
         if !options.force {
             guards::five_step_unmerged_check(&handle.branch, &self.repo_root, self.config.offline)?;
         }
 
-        // Step 4: Not locked (skipped if force_locked).
+        // Step 5: Not locked (skipped if force_locked).
         if !options.force_locked {
             guards::check_not_locked(handle)?;
         }
 
-        // Step 5: Transition to Deleting in state.json
+        // Step 6: Transition to Deleting in state.json
         let branch = handle.branch.clone();
         if let Err(e) = self.with_state(|s| {
             if let Some(entry) = s.active_worktrees.get_mut(&branch) {
@@ -752,7 +772,7 @@ impl Manager {
             eprintln!("[iso-code] WARNING: failed to persist Deleting state: {e}");
         }
 
-        // Step 6: EcosystemAdapter::teardown() if setup ran during create/attach.
+        // Step 7: EcosystemAdapter::teardown() if setup ran during create/attach.
         // Called before the worktree is physically removed so the adapter can
         // still inspect files it owns. Errors are logged (wrapped in
         // AdapterTeardownFailed for consistency with the setup path), not
@@ -773,15 +793,9 @@ impl Manager {
             }
         }
 
-        // Step 7: Remove worktree
-        // Try removing .DS_Store first on macOS (it blocks git worktree remove)
-        #[cfg(target_os = "macos")]
-        {
-            let ds_store = handle.path.join(".DS_Store");
-            if ds_store.exists() {
-                let _ = std::fs::remove_file(&ds_store);
-            }
-        }
+        // Step 8: Remove worktree. Clean again immediately before git removal
+        // in case Finder touched the tree after the preflight guard.
+        remove_ds_store_files_before_git_remove(&handle.path);
 
         if options.force_locked {
             git::worktree_remove_force(&self.repo_root, &handle.path)?;
@@ -789,7 +803,7 @@ impl Manager {
             git::worktree_remove(&self.repo_root, &handle.path)?;
         }
 
-        // Steps 7-8: Transition to Deleted, release port lease, remove from active
+        // Step 9: Transition to Deleted, release port lease, remove from active
         if let Err(e) = self.with_state(|s| {
             s.active_worktrees.remove(&branch);
             s.port_leases.remove(&branch);
@@ -905,14 +919,7 @@ impl Manager {
             }
 
             if !options.dry_run {
-                // Remove .DS_Store first on macOS
-                #[cfg(target_os = "macos")]
-                {
-                    let ds = wt.path.join(".DS_Store");
-                    if ds.exists() {
-                        let _ = std::fs::remove_file(&ds);
-                    }
-                }
+                remove_ds_store_files_before_git_remove(&wt.path);
 
                 if git::worktree_remove(&self.repo_root, &wt.path).is_ok() {
                     removed_entries.push((wt.path.clone(), Some(wt.branch.clone())));

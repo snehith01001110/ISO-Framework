@@ -10,6 +10,13 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+/// Remove Finder metadata files that can make `git worktree remove` treat an
+/// otherwise clean macOS worktree as non-empty.
+#[cfg(target_os = "macos")]
+pub(crate) fn remove_ds_store_files(root: &Path) -> Result<usize, std::io::Error> {
+    macos::remove_ds_store_files(root)
+}
+
 /// Copy a single file from `src` to `dst` respecting the given `ReflinkMode`.
 ///
 /// - `Required`: use CoW only; return `ReflinkNotSupported` if the FS doesn't support it.
