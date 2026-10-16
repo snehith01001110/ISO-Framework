@@ -53,7 +53,65 @@ impl StateLock {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        Self::acquire_existing(lock_path, timeout_ms)
+    }
 
+    /// Like [`StateLock::acquire`], but never creates the lock's parent directory.
+    /// A missing parent (for example, a moved or deleted repository) is returned
+    /// as an `Io` error of kind `NotFound` instead of being recreated.
+    pub fn acquire_existing(lock_path: &Path, timeout_ms: u64) -> Result<Self, WorktreeError> {
+        Self::acquire_existing_checked(lock_path, timeout_ms, || Ok(()))
+    }
+
+    /// Validate historical ownership on every retry and after flock, before writing
+    /// the lock payload. A caller's earlier check cannot cover a contended wait.
+    pub fn acquire_existing_checked(
+        lock_path: &Path,
+        timeout_ms: u64,
+        validate: impl Fn() -> Result<(), WorktreeError>,
+    ) -> Result<Self, WorktreeError> {
+        Self::acquire_checked(lock_path, timeout_ms, validate, true)
+    }
+
+    /// Acquire an already present lock file without creating it or its parent.
+    /// Restricted intent recording must not initialize missing replacement
+    /// state. The existing acquisition APIs keep their creation behavior.
+    pub fn acquire_present_checked(
+        lock_path: &Path,
+        timeout_ms: u64,
+        validate: impl Fn() -> Result<(), WorktreeError>,
+    ) -> Result<Self, WorktreeError> {
+        Self::acquire_checked(lock_path, timeout_ms, validate, false)
+    }
+
+    /// Recheck that the named lock still refers to the file whose flock we hold.
+    /// A detached descriptor cannot exclude writers using a replacement file.
+    #[cfg(unix)]
+    pub fn validate_held(&self) -> Result<(), WorktreeError> {
+        use std::os::unix::fs::MetadataExt;
+        let opened = self._file.metadata()?;
+        let named = fs::symlink_metadata(&self.lock_path)?;
+        if !opened.is_file()
+            || !named.is_file()
+            || opened.dev() != named.dev()
+            || opened.ino() != named.ino()
+            || opened.nlink() != 1
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "held operation lock identity changed or is unsafe",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn acquire_checked(
+        lock_path: &Path,
+        timeout_ms: u64,
+        validate: impl Fn() -> Result<(), WorktreeError>,
+        create_file: bool,
+    ) -> Result<Self, WorktreeError> {
         // Emit a network-FS warning once per acquisition if applicable.
         // Advisory flock may be unreliable on nfs/smbfs; we still attempt it.
         if let Some(dir) = lock_path.parent() {
@@ -69,9 +127,10 @@ impl StateLock {
         let start = std::time::Instant::now();
 
         for attempt in 0..Self::MAX_ATTEMPTS {
-            match Self::try_acquire(lock_path, &uuid) {
+            validate()?;
+            match Self::try_acquire(lock_path, &uuid, &validate, create_file) {
                 Ok(lock) => return Ok(lock),
-                Err(_) => {
+                Err(WorktreeError::StateLockContention { .. }) => {
                     // Check total timeout
                     if start.elapsed().as_millis() as u64 >= timeout_ms {
                         return Err(WorktreeError::StateLockContention { timeout_ms });
@@ -84,6 +143,7 @@ impl StateLock {
                     let sleep_ms = rand::random::<u64>() % (max_sleep + 1);
                     std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                 }
+                Err(error) => return Err(error),
             }
         }
 
@@ -99,13 +159,109 @@ impl StateLock {
     /// Writes the payload through the *same* file descriptor that holds
     /// the lock, avoiding a race where stale detection reads mid-truncate
     /// from a second handle.
-    fn try_acquire(lock_path: &Path, uuid: &str) -> Result<Self, WorktreeError> {
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(lock_path)?;
+    fn try_acquire(
+        lock_path: &Path,
+        uuid: &str,
+        validate: &impl Fn() -> Result<(), WorktreeError>,
+        create_file: bool,
+    ) -> Result<Self, WorktreeError> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::{
+                ffi::CString,
+                os::unix::{
+                    ffi::OsStrExt,
+                    fs::{MetadataExt, OpenOptionsExt},
+                    io::{AsRawFd, FromRawFd},
+                },
+            };
+            let parent = lock_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent)?;
+            let opened = directory.metadata()?;
+            let validate_parent = || -> Result<(), WorktreeError> {
+                validate()?;
+                let current = fs::metadata(parent)?;
+                if opened.dev() != current.dev() || opened.ino() != current.ino() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "operation lock parent identity changed",
+                    )
+                    .into());
+                }
+                Ok(())
+            };
+            let name = CString::new(
+                lock_path
+                    .file_name()
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "lock requires a filename",
+                        )
+                    })?
+                    .as_bytes(),
+            )
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid lock filename")
+            })?;
+            // Concurrent O_CREAT opens can return ENOENT on macOS even though a
+            // peer just created the file. Open existing files separately from
+            // exclusive creation; only a competing creator's EEXIST retries.
+            // Both operations stay anchored to the same validated directory.
+            let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let mut acquired = None;
+            for _ in 0..4 {
+                validate_parent()?;
+                let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+                if fd >= 0 {
+                    acquired = Some(unsafe { fs::File::from_raw_fd(fd) });
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::NotFound || !create_file {
+                    return Err(error.into());
+                }
+                validate_parent()?;
+                let fd = unsafe {
+                    libc::openat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        flags | libc::O_CREAT | libc::O_EXCL,
+                        0o600,
+                    )
+                };
+                if fd >= 0 {
+                    acquired = Some(unsafe { fs::File::from_raw_fd(fd) });
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+            acquired.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "operation lock changed repeatedly during creation",
+                )
+            })?
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let mut options = fs::OpenOptions::new();
+            options
+                .create(create_file)
+                .truncate(false)
+                .write(true)
+                .read(true);
+            options.open(lock_path)?
+        };
 
         // Try non-blocking exclusive lock (cross-platform)
         #[cfg(unix)]
@@ -113,7 +269,12 @@ impl StateLock {
             use std::os::unix::io::AsRawFd;
             let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if ret != 0 {
-                return Err(WorktreeError::StateLockContention { timeout_ms: 0 });
+                let error = std::io::Error::last_os_error();
+                return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                    WorktreeError::StateLockContention { timeout_ms: 0 }
+                } else {
+                    error.into()
+                });
             }
         }
 
@@ -133,6 +294,25 @@ impl StateLock {
             file = write_guard.into_inner().into_inner();
         }
 
+        validate()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = file.metadata()?;
+            let current = fs::symlink_metadata(lock_path)?;
+            if !opened.is_file()
+                || !current.is_file()
+                || opened.dev() != current.dev()
+                || opened.ino() != current.ino()
+                || opened.nlink() != 1
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "operation lock identity changed or is unsafe",
+                )
+                .into());
+            }
+        }
         // Write payload through the same fd (seek-to-start + truncate).
         use std::io::Seek;
         file.set_len(0)?;
@@ -331,6 +511,118 @@ mod tests {
 
         let lock2 = StateLock::acquire(&lock_path, 5000).unwrap();
         drop(lock2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simultaneous_first_acquirers_share_one_retained_inode() {
+        use std::{
+            cell::Cell,
+            os::unix::fs::MetadataExt,
+            sync::{Arc, Barrier},
+        };
+        for _ in 0..25 {
+            let dir = setup_dir();
+            let path = dir.path().join("state.lock");
+            let barrier = Arc::new(Barrier::new(4));
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    let path = path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        let calls = Cell::new(0);
+                        let lock = StateLock::acquire_existing_checked(&path, 5000, || {
+                            calls.set(calls.get() + 1);
+                            // All first opens reach the existing parent before any
+                            // thread creates the file. Contention retries do not wait.
+                            if calls.get() == 2 {
+                                barrier.wait();
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        let metadata = fs::symlink_metadata(lock.path()).unwrap();
+                        let identity = (metadata.dev(), metadata.ino());
+                        assert!(metadata.is_file());
+                        assert_eq!(metadata.nlink(), 1);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        identity
+                    })
+                })
+                .collect();
+            let identities: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            let retained = fs::symlink_metadata(&path).unwrap();
+            assert!(identities
+                .iter()
+                .all(|id| *id == (retained.dev(), retained.ino())));
+            let payload: LockPayload = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert!(!payload.uuid.is_empty());
+        }
+    }
+
+    #[test]
+    fn checked_lock_refuses_before_open_and_before_payload_write() {
+        use std::cell::Cell;
+        let dir = setup_dir();
+        let path = dir.path().join("state.lock");
+        let fail = || {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity unavailable").into())
+        };
+        assert!(StateLock::acquire_existing_checked(&path, 100, fail).is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"retained-lock-bytes").unwrap();
+        let calls = Cell::new(0);
+        let result = StateLock::acquire_existing_checked(&path, 100, || {
+            calls.set(calls.get() + 1);
+            // Unix validates before open, after anchoring parent, and after flock.
+            if calls.get() >= if cfg!(unix) { 3 } else { 2 } {
+                fail()
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"retained-lock-bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_refuses_symlink_and_hardlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = setup_dir();
+        let target = dir.path().join("unrelated");
+        let lock = dir.path().join("state.lock");
+        fs::write(&target, b"retain-target").unwrap();
+        symlink(&target, &lock).unwrap();
+        assert!(StateLock::acquire_existing(&lock, 100).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"retain-target");
+        fs::remove_file(&lock).unwrap();
+        fs::hard_link(&target, &lock).unwrap();
+        assert!(StateLock::acquire_existing(&lock, 100).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"retain-target");
+    }
+
+    #[test]
+    fn test_permanent_open_failure_is_not_lock_contention() {
+        let dir = setup_dir();
+        let started = std::time::Instant::now();
+        // Opening a directory as the lock file fails even when tests run as root.
+        let result = StateLock::acquire(dir.path(), 5000);
+        assert!(matches!(result, Err(WorktreeError::Io(_))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_acquire_existing_never_creates_the_parent() {
+        let dir = setup_dir();
+        let missing = dir.path().join("moved").join(".git");
+        let result = StateLock::acquire_existing(&missing.join("state.lock"), 5000);
+        assert!(
+            matches!(&result, Err(WorktreeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+        );
+        assert!(!dir.path().join("moved").exists());
+        let lock = StateLock::acquire_existing(&dir.path().join("state.lock"), 5000);
+        assert!(lock.is_ok());
     }
 
     #[test]
