@@ -215,11 +215,7 @@ pub fn ensure_state_dir(
 /// Read and parse state.json, migrating from v1 if needed.
 /// If the file is missing, returns a fresh empty state.
 ///
-/// If the file exists but cannot be parsed as JSON, the corrupt file is
-/// renamed to `state.json.corrupt.<timestamp>` and a fresh empty state is
-/// returned. The next `list()` will repopulate active worktrees from
-/// `git worktree list`. A migration failure (unknown schema version) is
-/// surfaced as `StateCorrupted` — we don't clobber data we can't interpret.
+/// Corrupt or unknown state fails closed. The original bytes are preserved for recovery.
 pub fn read_state(
     repo_root: &Path,
     home_override: Option<&Path>,
@@ -232,23 +228,10 @@ pub fn read_state(
     }
 
     let raw_bytes = fs::read(&path)?;
-    let raw: Value = match serde_json::from_slice(&raw_bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            let ts = chrono::Utc::now().timestamp();
-            let backup = path.with_extension(format!("json.corrupt.{ts}"));
-            let rename_result = fs::rename(&path, &backup);
-            eprintln!(
-                "[iso-code] WARNING: state.json is corrupt ({e}); {} rebuilding from git",
-                match &rename_result {
-                    Ok(_) => format!("moved to {}", backup.display()),
-                    Err(re) => format!("could not back up ({re});"),
-                }
-            );
-            let repo_id = compute_repo_id(repo_root);
-            return Ok(StateV2::new_empty(repo_id));
-        }
-    };
+    let raw: Value =
+        serde_json::from_slice(&raw_bytes).map_err(|e| WorktreeError::StateCorrupted {
+            reason: format!("{}: {e}; original state preserved", path.display()),
+        })?;
 
     migrate(raw)
 }
@@ -281,6 +264,7 @@ pub fn write_state(
 
     // Atomic rename
     fs::rename(&tmp_path, &final_path)?;
+    fs::File::open(&dir)?.sync_all()?;
 
     Ok(())
 }
@@ -669,28 +653,17 @@ mod tests {
     }
 
     #[test]
-    fn test_corrupt_json_rebuilds_empty_and_backs_up() {
+    fn test_corrupt_json_is_preserved_and_rejected() {
         let dir = setup_repo();
         ensure_state_dir(dir.path(), None).unwrap();
         let path = state_json_path(dir.path(), None);
-        fs::write(&path, "this is not valid json {{{").unwrap();
-
-        let state = read_state(dir.path(), None).expect("corrupt JSON should rebuild empty");
-        assert!(state.active_worktrees.is_empty());
-        assert_eq!(state.schema_version, 2);
-
-        // Corrupt file moved aside with a .corrupt.<ts> suffix.
-        let sd = state_dir(dir.path(), None);
-        let moved: Vec<_> = fs::read_dir(&sd)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("state.json.corrupt.")
-            })
-            .collect();
-        assert_eq!(moved.len(), 1, "corrupt backup should exist");
+        let bytes = b"this is not valid json {{{";
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            read_state(dir.path(), None),
+            Err(WorktreeError::StateCorrupted { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
     #[test]

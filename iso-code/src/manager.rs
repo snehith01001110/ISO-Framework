@@ -199,11 +199,8 @@ impl Manager {
     pub fn list(&self) -> Result<Vec<WorktreeHandle>, WorktreeError> {
         let mut git_worktrees = self.list_raw()?;
 
-        // Try to reconcile with state — if state read fails, just return git list
-        let state = match state::read_state(&self.repo_root, self.config.home_override.as_deref()) {
-            Ok(s) => s,
-            Err(_) => return Ok(git_worktrees),
-        };
+        // Reconcile with state; an unreadable state fails closed.
+        let state = state::read_state(&self.repo_root, self.config.home_override.as_deref())?;
 
         // Enrich git handles with state.json metadata. base_commit in the
         // porcelain output is the current HEAD, but WorktreeHandle.base_commit
@@ -307,7 +304,7 @@ impl Manager {
         let target_path = path.as_ref().to_path_buf();
 
         // Step 1: Run pre-create guards
-        let existing = self.list().unwrap_or_default();
+        let existing = self.list()?;
         let crypt_status = guards::run_pre_create_guards(guards::PreCreateArgs {
             repo: &self.repo_root,
             branch: &branch,
@@ -364,7 +361,7 @@ impl Manager {
 
         // Step 2: Persist a `Creating` entry so a crash before the worktree
         // exists is still recoverable.
-        if let Err(e) = self.with_state(|s| {
+        self.with_state(|s| {
             s.active_worktrees.insert(
                 branch.clone(),
                 ActiveWorktreeEntry {
@@ -384,9 +381,7 @@ impl Manager {
                 },
             );
             Ok(())
-        }) {
-            eprintln!("[iso-code] WARNING: failed to persist Creating state: {e}");
-        }
+        })?;
 
         // Step 3: Materialize the worktree on disk.
         let add_result = git::worktree_add(
@@ -400,10 +395,7 @@ impl Manager {
         );
 
         if let Err(e) = add_result {
-            // git worktree add may leave a half-created directory behind.
-            // Scrub it directly — calling `git worktree remove` on a path that
-            // was never registered would itself fail.
-            let _ = std::fs::remove_dir_all(&target_path);
+            // Never recursively remove a path after a failed add: another owner may have created it.
             // Clean up the Creating entry from state.json
             if let Err(se) = self.with_state(|s| {
                 s.active_worktrees.remove(&branch);
@@ -529,7 +521,7 @@ impl Manager {
         let canon_path = dunce::canonicalize(&target_path).unwrap_or(target_path);
 
         // Persist Active state to state.json
-        if let Err(e) = self.with_state(|s| {
+        self.with_state(|s| {
             if let Some(entry) = s.active_worktrees.get_mut(&branch) {
                 entry.state = final_state.clone();
                 entry.path = canon_path.to_string_lossy().to_string();
@@ -538,9 +530,7 @@ impl Manager {
                 entry.setup_complete = setup_complete;
             }
             Ok(())
-        }) {
-            eprintln!("[iso-code] WARNING: failed to persist Active state: {e}");
-        }
+        })?;
 
         let handle = WorktreeHandle::new(
             canon_path,
