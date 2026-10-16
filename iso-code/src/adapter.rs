@@ -1,13 +1,12 @@
-//! Ecosystem adapter trait and environment-variable injection.
+//! Ecosystem adapter trait and per-call setup environment.
 //!
 //! An [`EcosystemAdapter`] bootstraps language- or framework-specific state
 //! inside a new worktree (e.g. `npm install`, copying `.env`, creating a
 //! `uv` venv) and tears that state down when the worktree is deleted.
 //!
-//! The core library is responsible for populating the environment with
-//! [`EnvVars`] before invoking the adapter. Adapters read those variables
-//! either directly via [`std::env::var`] or by forwarding them to a child
-//! process via [`std::process::Command::envs`].
+//! The core library supplies owned [`SetupEnvironment`] values in
+//! [`SetupContext`]. Adapters read the context or explicitly forward its pairs
+//! through [`std::process::Command::envs`]. Setup never changes process globals.
 //!
 //! PRD reference: Section 6 (EcosystemAdapter Trait). The trait signature is
 //! authoritative — do not add or rename methods in place; new capabilities
@@ -20,9 +19,9 @@ use crate::types::ReflinkMode;
 
 /// Trait for language/framework-specific setup in new worktrees.
 ///
-/// ## Environment variables injected before `setup()`
+/// ## Per-call environment supplied to `setup()`
 ///
-/// The core library sets 11 environment variables before every call to
+/// The core library supplies 11 environment values for every call to
 /// [`EcosystemAdapter::setup`]. Six are canonical `ISO_CODE_*` variables; the
 /// other five are compatibility aliases for tools that predate iso-code.
 ///
@@ -43,9 +42,9 @@ use crate::types::ReflinkMode;
 /// - `WM_WORKTREE_PATH` ↔ `ISO_CODE_PATH`
 /// - `WM_PROJECT_ROOT` ↔ `ISO_CODE_REPO`
 ///
-/// In-process adapters see these via [`std::env::var`]. Shell-out adapters
-/// (see upcoming `ShellCommandAdapter`) receive them via
-/// [`std::process::Command::envs`].
+/// In-process adapters read [`SetupContext::environment`]. Shell-out adapters
+/// forward [`SetupEnvironment::as_pairs`] through [`std::process::Command::envs`].
+/// Concurrent calls own separate values; the process environment is unchanged.
 pub trait EcosystemAdapter: Send + Sync {
     /// Name used in `state.json` and log messages (e.g. `"default"`, `"shell-command"`, `"pnpm"`).
     fn name(&self) -> &str;
@@ -62,11 +61,11 @@ pub trait EcosystemAdapter: Send + Sync {
     /// the repository root the worktree was spawned from (used for copying
     /// `.env` files and other un-tracked state that needs to cross over).
     /// `ctx` carries per-call options from [`CreateOptions`](crate::types::CreateOptions)
-    /// that the adapter must respect — currently
-    /// [`SetupContext::reflink_mode`] for file-copying adapters.
+    /// that the adapter must respect, including
+    /// [`SetupContext::reflink_mode`] and [`SetupContext::environment`].
     ///
     /// All 11 environment variables listed in the trait-level doc comment
-    /// are set by the caller before this method runs.
+    /// are available in the context; they are never set in the process environment.
     fn setup(
         &self,
         worktree_path: &Path,
@@ -98,29 +97,41 @@ pub trait EcosystemAdapter: Send + Sync {
 /// (e.g. [`ReflinkMode`] for file-copying adapters). New per-call options
 /// are added as fields here — not as new method parameters — so the trait
 /// signature stays stable as the caller's needs evolve.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SetupContext {
     /// Copy-on-Write mode for any file-copying the adapter performs.
     /// Mirrors [`CreateOptions::reflink_mode`](crate::types::CreateOptions::reflink_mode).
     pub reflink_mode: ReflinkMode,
+    /// Owned setup values supplied by Manager for this call only.
+    /// Direct callers may supply their own values; a default context has none.
+    pub environment: Option<SetupEnvironment>,
 }
 
 impl SetupContext {
     /// Construct a `SetupContext` with an explicit reflink mode.
     pub fn new(reflink_mode: ReflinkMode) -> Self {
-        Self { reflink_mode }
+        Self {
+            reflink_mode,
+            environment: None,
+        }
+    }
+
+    /// Supply an owned environment without changing process-wide variables.
+    pub fn with_environment(mut self, environment: SetupEnvironment) -> Self {
+        self.environment = Some(environment);
+        self
     }
 }
 
-/// Values injected into the environment before calling [`EcosystemAdapter::setup`].
+/// Values supplied into the environment before calling [`EcosystemAdapter::setup`].
 ///
 /// Built by the `Manager` from the in-flight [`WorktreeHandle`](crate::types::WorktreeHandle)
-/// and applied via [`EnvVars::apply_to_process`] (for in-process adapters) or
-/// [`EnvVars::as_pairs`] (for shell-out adapters). Keeping the mapping in one
+/// and carried in [`SetupContext::environment`]. Shell adapters explicitly pass
+/// [`SetupEnvironment::as_pairs`] to children. Keeping the mapping in one
 /// place guarantees the canonical and compatibility names stay in sync.
 #[derive(Debug, Clone)]
-pub(crate) struct EnvVars {
+pub struct SetupEnvironment {
     pub path: String,
     pub branch: String,
     pub repo: String,
@@ -129,9 +140,9 @@ pub(crate) struct EnvVars {
     pub uuid: String,
 }
 
-impl EnvVars {
+impl SetupEnvironment {
     /// Flatten to the 11 `(key, value)` pairs documented on [`EcosystemAdapter`].
-    pub(crate) fn as_pairs(&self) -> [(&'static str, &str); 11] {
+    pub fn as_pairs(&self) -> [(&'static str, &str); 11] {
         [
             ("ISO_CODE_PATH", &self.path),
             ("ISO_CODE_BRANCH", &self.branch),
@@ -146,42 +157,6 @@ impl EnvVars {
             ("WM_PROJECT_ROOT", &self.repo),
         ]
     }
-
-    /// Apply the pairs to the current process environment.
-    ///
-    /// Returns a [`ScopedEnv`] guard that restores the prior values on drop.
-    /// The restore step is what lets concurrent tests (or serial create calls
-    /// in a long-running process) observe a clean environment after each
-    /// `setup()`. It is NOT a safety barrier against concurrent writers —
-    /// `std::env::set_var` is process-global, so `Manager` instances called
-    /// from multiple threads still need external synchronization.
-    pub(crate) fn apply_to_process(&self) -> ScopedEnv {
-        let pairs = self.as_pairs();
-        let mut prior: Vec<(&'static str, Option<std::ffi::OsString>)> =
-            Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            prior.push((k, std::env::var_os(k)));
-            std::env::set_var(k, v);
-        }
-        ScopedEnv { prior }
-    }
-}
-
-/// RAII guard restoring the environment variables captured by
-/// [`EnvVars::apply_to_process`] when dropped.
-pub(crate) struct ScopedEnv {
-    prior: Vec<(&'static str, Option<std::ffi::OsString>)>,
-}
-
-impl Drop for ScopedEnv {
-    fn drop(&mut self) {
-        for (k, v) in self.prior.drain(..) {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -190,7 +165,7 @@ mod tests {
 
     #[test]
     fn env_vars_as_pairs_contains_all_11_keys() {
-        let env = EnvVars {
+        let env = SetupEnvironment {
             path: "/tmp/wt".to_string(),
             branch: "feature".to_string(),
             repo: "/tmp/repo".to_string(),
@@ -219,7 +194,7 @@ mod tests {
 
     #[test]
     fn compatibility_aliases_mirror_canonical_values() {
-        let env = EnvVars {
+        let env = SetupEnvironment {
             path: "/abs/wt".to_string(),
             branch: "b".to_string(),
             repo: "/abs/repo".to_string(),
@@ -236,28 +211,21 @@ mod tests {
     }
 
     #[test]
-    fn scoped_env_restores_prior_values_on_drop() {
-        let key = "ISO_CODE_PATH";
-        let sentinel = "previous-value";
-        std::env::set_var(key, sentinel);
-
-        let env = EnvVars {
-            path: "/tmp/other".to_string(),
-            branch: "b".to_string(),
-            repo: "/tmp/repo".to_string(),
-            name: "n".to_string(),
+    fn context_owns_values_without_changing_process_environment() {
+        let before = std::env::var_os("ISO_CODE_PATH");
+        let context = SetupContext::default().with_environment(SetupEnvironment {
+            path: "/tmp/other".into(),
+            branch: "b".into(),
+            repo: "/tmp/repo".into(),
+            name: "n".into(),
             port: String::new(),
-            uuid: "u".to_string(),
-        };
-        {
-            let _guard = env.apply_to_process();
-            assert_eq!(std::env::var(key).unwrap(), "/tmp/other");
-        }
-        assert_eq!(
-            std::env::var(key).unwrap(),
-            sentinel,
-            "ScopedEnv must restore the prior ISO_CODE_PATH value"
-        );
-        std::env::remove_var(key);
+            uuid: "u".into(),
+        });
+        let cloned = context.clone();
+        assert_eq!(context.environment.as_ref().unwrap().path, "/tmp/other");
+        drop(context);
+        assert_eq!(cloned.environment.as_ref().unwrap().path, "/tmp/other");
+        drop(cloned);
+        assert_eq!(std::env::var_os("ISO_CODE_PATH"), before);
     }
 }

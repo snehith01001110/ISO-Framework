@@ -14,7 +14,7 @@ pub mod types;
 pub mod util;
 
 // Re-export all public types at the crate root
-pub use adapter::{EcosystemAdapter, SetupContext};
+pub use adapter::{EcosystemAdapter, SetupContext, SetupEnvironment};
 pub use adapters::{DefaultAdapter, ShellCommandAdapter};
 pub use error::WorktreeError;
 pub use manager::Manager;

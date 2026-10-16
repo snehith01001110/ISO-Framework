@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::adapter::{EcosystemAdapter, EnvVars, SetupContext};
+use crate::adapter::{EcosystemAdapter, SetupContext, SetupEnvironment};
 use crate::error::WorktreeError;
 use crate::git;
 use crate::guards;
@@ -485,7 +485,7 @@ impl Manager {
             };
 
             let repo_root = self.repo_root.clone();
-            let env = EnvVars {
+            let env = SetupEnvironment {
                 path: target_path.to_string_lossy().into_owned(),
                 branch: branch.clone(),
                 repo: repo_root.to_string_lossy().into_owned(),
@@ -494,11 +494,8 @@ impl Manager {
                 uuid: session_uuid.clone(),
             };
             let adapter_name_owned = adapter.name().to_string();
-            let ctx = SetupContext::new(options.reflink_mode);
-            let result = {
-                let _guard = env.apply_to_process();
-                adapter.setup(&target_path, &repo_root, &ctx)
-            };
+            let ctx = SetupContext::new(options.reflink_mode).with_environment(env);
+            let result = adapter.setup(&target_path, &repo_root, &ctx);
             match result {
                 Ok(()) => (Some(adapter_name_owned), true),
                 Err(e) => {
@@ -650,7 +647,7 @@ impl Manager {
                 return Err(WorktreeError::SetupRequestedWithoutAdapter);
             };
             let repo_root = self.repo_root.clone();
-            let env = EnvVars {
+            let env = SetupEnvironment {
                 path: target_path.to_string_lossy().into_owned(),
                 branch: branch.clone(),
                 repo: repo_root.to_string_lossy().into_owned(),
@@ -659,11 +656,8 @@ impl Manager {
                 uuid: session_uuid.clone(),
             };
             let adapter_name_owned = adapter.name().to_string();
-            let ctx = SetupContext::default();
-            let result = {
-                let _guard = env.apply_to_process();
-                adapter.setup(&target_path, &repo_root, &ctx)
-            };
+            let ctx = SetupContext::default().with_environment(env);
+            let result = adapter.setup(&target_path, &repo_root, &ctx);
             match result {
                 Ok(()) => (Some(adapter_name_owned), true),
                 Err(e) => {
@@ -2075,25 +2069,11 @@ mod tests {
             &self,
             _worktree_path: &Path,
             _source: &Path,
-            _ctx: &SetupContext,
+            ctx: &SetupContext,
         ) -> Result<(), WorktreeError> {
             let mut map = self.captured.lock().unwrap();
-            for key in [
-                "ISO_CODE_PATH",
-                "ISO_CODE_BRANCH",
-                "ISO_CODE_REPO",
-                "ISO_CODE_NAME",
-                "ISO_CODE_PORT",
-                "ISO_CODE_UUID",
-                "CCMANAGER_WORKTREE_PATH",
-                "CCMANAGER_BRANCH_NAME",
-                "CCMANAGER_GIT_ROOT",
-                "WM_WORKTREE_PATH",
-                "WM_PROJECT_ROOT",
-            ] {
-                if let Ok(v) = std::env::var(key) {
-                    map.insert(key.to_string(), v);
-                }
+            for (key, value) in ctx.environment.as_ref().unwrap().as_pairs() {
+                map.insert(key.to_string(), value.to_string());
             }
             Ok(())
         }
@@ -2103,7 +2083,7 @@ mod tests {
     }
 
     #[test]
-    fn test_create_injects_all_11_env_vars_before_setup() {
+    fn test_create_supplies_all_11_env_values_to_setup() {
         let repo = create_test_repo();
         let captured = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let adapter = Box::new(EnvCaptureAdapter {

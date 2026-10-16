@@ -104,17 +104,16 @@ impl EcosystemAdapter for ShellCommandAdapter {
         &self,
         worktree_path: &Path,
         _source_worktree: &Path,
-        _ctx: &SetupContext,
+        ctx: &SetupContext,
     ) -> Result<(), WorktreeError> {
-        // Snapshot the ISO_CODE_* vars injected by the Manager before this call.
-        // We store them keyed by worktree path so teardown can replay them even
-        // though the Manager does not re-inject them during delete.
+        // Retain this call's values for teardown, without reading process globals.
+        let environment = ctx.environment.as_ref();
         let captured = CapturedEnv {
-            branch: std::env::var("ISO_CODE_BRANCH").unwrap_or_default(),
-            repo: std::env::var("ISO_CODE_REPO").unwrap_or_default(),
-            name: std::env::var("ISO_CODE_NAME").unwrap_or_default(),
-            port: std::env::var("ISO_CODE_PORT").unwrap_or_default(),
-            uuid: std::env::var("ISO_CODE_UUID").unwrap_or_default(),
+            branch: environment.map(|e| e.branch.clone()).unwrap_or_default(),
+            repo: environment.map(|e| e.repo.clone()).unwrap_or_default(),
+            name: environment.map(|e| e.name.clone()).unwrap_or_default(),
+            port: environment.map(|e| e.port.clone()).unwrap_or_default(),
+            uuid: environment.map(|e| e.uuid.clone()).unwrap_or_default(),
         };
 
         if let Some(cmd) = &self.post_create {
@@ -286,10 +285,7 @@ fn run_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use tempfile::TempDir;
-
-    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn tmp() -> TempDir {
         TempDir::new().unwrap()
@@ -434,22 +430,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn env_vars_injected_into_post_create() {
-        let _lock = ENV_TEST_LOCK.lock().unwrap();
         let dir = tmp();
         let out_file = dir.path().join("branch.txt");
         let out_str = out_file.to_str().unwrap();
 
-        // ISO_CODE_BRANCH is set by the Manager before calling setup(); we set
-        // it manually here to replicate that behavior in a unit test.
-        std::env::set_var("ISO_CODE_BRANCH", "test-branch");
+        let context = ctx().with_environment(crate::SetupEnvironment {
+            path: dir.path().to_string_lossy().into_owned(),
+            branch: "test-branch".into(),
+            repo: dir.path().to_string_lossy().into_owned(),
+            name: "test".into(),
+            port: String::new(),
+            uuid: "test-uuid".into(),
+        });
 
         let adapter = ShellCommandAdapter {
             post_create: Some(format!("echo \"$ISO_CODE_BRANCH\" > '{out_str}'")),
             ..ShellCommandAdapter::default()
         };
 
-        adapter.setup(dir.path(), dir.path(), &ctx()).unwrap();
-        std::env::remove_var("ISO_CODE_BRANCH");
+        adapter.setup(dir.path(), dir.path(), &context).unwrap();
 
         let contents = std::fs::read_to_string(&out_file).unwrap();
         assert!(
@@ -461,14 +460,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn env_vars_replayed_into_teardown_commands() {
-        let _lock = ENV_TEST_LOCK.lock().unwrap();
         let worktree = tmp();
         let signal = tmp();
         let out_file = signal.path().join("branch.txt");
         let out_str = out_file.to_str().unwrap();
 
-        std::env::set_var("ISO_CODE_BRANCH", "teardown-branch");
-        std::env::set_var("ISO_CODE_REPO", worktree.path().to_str().unwrap());
+        let context = ctx().with_environment(crate::SetupEnvironment {
+            path: worktree.path().to_string_lossy().into_owned(),
+            branch: "teardown-branch".into(),
+            repo: worktree.path().to_string_lossy().into_owned(),
+            name: "test".into(),
+            port: String::new(),
+            uuid: "teardown-uuid".into(),
+        });
 
         let adapter = ShellCommandAdapter {
             post_create: Some("echo ok".into()),
@@ -477,13 +481,11 @@ mod tests {
         };
 
         adapter
-            .setup(worktree.path(), worktree.path(), &ctx())
+            .setup(worktree.path(), worktree.path(), &context)
             .unwrap();
-        std::env::remove_var("ISO_CODE_BRANCH");
-        std::env::remove_var("ISO_CODE_REPO");
+        drop(context);
 
-        // After remove_var the env vars are gone from the process; the adapter
-        // must replay the snapshot it captured during setup.
+        // Teardown must replay its retained per-call snapshot after context drop.
         adapter.teardown(worktree.path()).unwrap();
 
         let contents = std::fs::read_to_string(&out_file).unwrap();
