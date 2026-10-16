@@ -21,7 +21,7 @@ iso-code fixes all of these with a single shared library.
 
 ```toml
 [dependencies]
-iso-code = "0.1"
+iso-code = "0.2"
 ```
 
 CLI:
@@ -131,11 +131,28 @@ Add to your Claude Code config:
 ## Safety Guarantees
 
 - Never deletes branches with unmerged commits (5-step check)
-- Never leaves partial worktrees on disk (cleanup-on-failure)
+- Never leaves a partial worktree after a successful `git worktree add`; never recursively removes a path after a failed one, since another owner may have created it
 - Never corrupts git-crypt repos (post-create verification)
 - Never creates nested worktrees (bidirectional path check)
 - Never evicts locked worktrees (unconditional protection)
-- State.json is crash-safe (atomic write via tmp + fsync + rename)
+- State.json is crash-safe (atomic write via tmp + fsync + rename + directory fsync) and fails closed: corrupt state is an error and its bytes are kept
+- Setup values are passed to adapters in `SetupContext`, never through the process environment, so concurrent managers don't race
+
+## Owned Worktrees (Unix)
+
+`Manager::create_owned` and the `restricted` module serve applications that
+must prove who owns each worktree before changing it. The caller captures an
+`OwnerIntent` (session and project IDs plus the identities of its data
+directory, the repository root and the Git common directory) and holds the
+repository's common operation lock. The worktree is created locked, with no
+setup, ports, sweeps or rollback deletion, and every later operation
+(`retained_entry`, `with_owned_locked_checked`, `forget_cleaned`, ...) is
+checked against the stored owner record. State reads are bounded and never
+follow symbolic links.
+
+The on-disk names (`atlas-iso`, `atlas-operation.lock`, the `atlas_owner`
+record and `atlas/<session id>` branches) come from the first application
+that embeds this profile and stay fixed for existing repositories.
 
 ## License
 

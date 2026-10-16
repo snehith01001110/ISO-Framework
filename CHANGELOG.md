@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-10-16
+
+### Added
+
+- Owned-worktree profile (Unix): `Manager::create_owned` and the `restricted`
+  module, where the embedding application records who owns each worktree and
+  every change is checked against that record.
+- `StateLock::acquire_existing` and `StateLock::acquire_existing_checked`,
+  which never create the lock's parent and validate the caller's directory
+  identity around every attempt.
+- `SetupEnvironment`, carried in `SetupContext::environment`.
+
+### Changed
+
+- Setup values are passed to adapters in `SetupContext` instead of being set
+  in the process environment; `ShellCommandAdapter` forwards them explicitly.
+  `SetupContext` is `Clone` rather than `Copy`.
+- Corrupt or unreadable `state.json` is an error (`StateCorrupted`); its bytes
+  are kept instead of being moved aside and replaced with empty state.
+- `list()` and `create()` propagate state read errors, and `create()` returns
+  failures to persist its Creating or Active entry instead of warning.
+- On macOS, delete removes `.DS_Store` files before the dirty check and again
+  before `git worktree remove`.
+
+### Fixed
+
+- A failed `git worktree add` no longer recursively removes the target path.
+- Permanent lock open/write and flock errors are returned instead of being
+  reported as lock contention.
+- The state directory is fsynced after the atomic rename.
+- A race when two managers ran adapter setup concurrently.
+
 ## [0.1.1] - 2026-04-18
 
 ## [0.1.0] - 2026-04-16
@@ -25,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `iso-code-mcp` stdio JSON-RPC 2.0 server with annotated MCP tool definitions.
 - CI with clippy enforcement and nightly stress test gates.
 
-[Unreleased]: https://github.com/snehith01001110/ISO-Framework/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/snehith01001110/ISO-Framework/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/snehith01001110/ISO-Framework/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/snehith01001110/ISO-Framework/releases/tag/v0.1.1
 [0.1.0]: https://github.com/snehith01001110/ISO-Framework/releases/tag/v0.1.0
