@@ -58,6 +58,10 @@ pub struct Manager {
     consecutive_git_failures: std::cell::Cell<u32>,
     /// Optional ecosystem adapter for post-create/attach setup (e.g., npm install).
     adapter: Option<Box<dyn EcosystemAdapter>>,
+    #[cfg(unix)]
+    owner_intent: Option<crate::restricted::OwnerIntent>,
+    #[cfg(unix)]
+    owned_store: Option<crate::restricted::Store>,
 }
 
 impl Manager {
@@ -94,6 +98,10 @@ impl Manager {
             capabilities,
             consecutive_git_failures: std::cell::Cell::new(0),
             adapter,
+            #[cfg(unix)]
+            owner_intent: None,
+            #[cfg(unix)]
+            owned_store: None,
         };
 
         // Startup orphan scan — non-fatal; surface as a warning only.
@@ -128,6 +136,10 @@ impl Manager {
     where
         F: FnOnce(&mut state::StateV2) -> Result<(), WorktreeError>,
     {
+        #[cfg(unix)]
+        if let Some(store) = &self.owned_store {
+            return store.update(f);
+        }
         state::with_state_timeout(
             &self.repo_root,
             self.config.home_override.as_deref(),
@@ -200,6 +212,13 @@ impl Manager {
         let mut git_worktrees = self.list_raw()?;
 
         // Reconcile with state; an unreadable state fails closed.
+        #[cfg(unix)]
+        let state = if let Some(store) = &self.owned_store {
+            store.read()?
+        } else {
+            state::read_state(&self.repo_root, self.config.home_override.as_deref())?
+        };
+        #[cfg(not(unix))]
         let state = state::read_state(&self.repo_root, self.config.home_override.as_deref())?;
 
         // Enrich git handles with state.json metadata. base_commit in the
@@ -216,6 +235,11 @@ impl Manager {
                 wt.setup_complete = entry.setup_complete;
                 wt.port = entry.port;
             }
+        }
+
+        #[cfg(unix)]
+        if self.owner_intent.is_some() {
+            return Ok(git_worktrees);
         }
 
         // Reconcile: move state entries not in git to stale_worktrees, sweep leases
@@ -278,6 +302,40 @@ impl Manager {
         Ok(git_worktrees)
     }
 
+    /// Create an owned worktree (see [`crate::restricted`]): no constructor/list
+    /// sweeps, setup, ports or rollback deletion. The caller holds the common
+    /// operation lock. Legacy metadata is retained.
+    #[cfg(unix)]
+    pub fn create_owned(
+        owner: crate::restricted::OwnerIntent,
+    ) -> Result<(WorktreeHandle, CopyOutcome), WorktreeError> {
+        owner.validate()?;
+        let config = Config {
+            home_override: Some(owner.common.path.join("atlas-iso")),
+            creator_name: "Atlas".into(),
+            offline: true,
+            lock_timeout_ms: 5000,
+            ..Config::default()
+        };
+        let store = crate::restricted::Store::open(&owner)?;
+        store.read()?;
+        let manager = Self {
+            repo_root: owner.root.path.clone(),
+            config,
+            capabilities: git::detect_git_version()?,
+            consecutive_git_failures: std::cell::Cell::new(0),
+            adapter: None,
+            owner_intent: Some(owner.clone()),
+            owned_store: Some(store),
+        };
+        let options = CreateOptions {
+            lock: true,
+            lock_reason: Some("Atlas workspace: retain until explicitly reviewed".into()),
+            ..CreateOptions::default()
+        };
+        manager.create(&owner.branch, &owner.path, options)
+    }
+
     /// Create a new managed worktree.
     ///
     /// The sequence is ordered and must not be reshuffled:
@@ -335,6 +393,14 @@ impl Manager {
         //   explicit base that doesn't match the tip is rejected so WorktreeHandle
         //   .base_commit reflects what's actually on disk.
         let is_new_branch = !git::branch_exists(&self.repo_root, &branch)?;
+        #[cfg(unix)]
+        if self.owner_intent.is_some() && !is_new_branch {
+            return Err(WorktreeError::StateCorrupted {
+                reason:
+                    "Owned worktree branch already exists; retain it and use a new session identity"
+                        .into(),
+            });
+        }
 
         let base_commit = if is_new_branch {
             let base_ref = options.base.as_deref().unwrap_or("HEAD");
@@ -358,10 +424,40 @@ impl Manager {
         let session_uuid = uuid::Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now();
         let creator_pid = std::process::id();
+        #[cfg(unix)]
+        let owner_record =
+            self.owner_intent
+                .as_ref()
+                .map(|intent| crate::restricted::OwnerRecord {
+                    intent: intent.clone(),
+                    base_commit: base_commit.clone(),
+                });
 
         // Step 2: Persist a `Creating` entry so a crash before the worktree
         // exists is still recoverable.
         self.with_state(|s| {
+            #[cfg(unix)]
+            if self.owner_intent.is_some()
+                && (s.active_worktrees.contains_key(&branch)
+                    || s.stale_worktrees.contains_key(&branch))
+            {
+                return Err(WorktreeError::StateCorrupted {
+                    reason:
+                        "Owned worktree has retained ISO metadata; it must be reconciled explicitly"
+                            .into(),
+                });
+            }
+            #[allow(unused_mut)]
+            let mut extra = std::collections::HashMap::new();
+            #[cfg(unix)]
+            if let Some(owner) = &owner_record {
+                extra.insert(
+                    crate::restricted::OWNER_KEY.into(),
+                    serde_json::to_value(owner).map_err(|e| WorktreeError::StateCorrupted {
+                        reason: e.to_string(),
+                    })?,
+                );
+            }
             s.active_worktrees.insert(
                 branch.clone(),
                 ActiveWorktreeEntry {
@@ -377,24 +473,38 @@ impl Manager {
                     adapter: None,
                     setup_complete: false,
                     port: None,
-                    extra: std::collections::HashMap::new(),
+                    extra,
                 },
             );
             Ok(())
         })?;
 
         // Step 3: Materialize the worktree on disk.
+        let creation_ref = options.base.as_deref();
+        #[cfg(unix)]
+        let creation_ref = if self.owner_intent.is_some() {
+            Some(base_commit.as_str())
+        } else {
+            creation_ref
+        };
         let add_result = git::worktree_add(
             &self.repo_root,
             &target_path,
             &branch,
-            options.base.as_deref(),
+            creation_ref,
             is_new_branch,
             options.lock,
             options.lock_reason.as_deref(),
         );
 
         if let Err(e) = add_result {
+            #[cfg(unix)]
+            if self.owner_intent.is_some() {
+                return Err(e); // Creating evidence and partial artifacts remain.
+            }
+            // git worktree add may leave a half-created directory behind.
+            // Scrub it directly — calling `git worktree remove` on a path that
+            // was never registered would itself fail.
             // Never recursively remove a path after a failed add: another owner may have created it.
             // Clean up the Creating entry from state.json
             if let Err(se) = self.with_state(|s| {
@@ -408,6 +518,10 @@ impl Manager {
 
         // Step 4: Post-create git-crypt verification.
         if let Err(e) = git::post_create_git_crypt_check(&target_path) {
+            #[cfg(unix)]
+            if self.owner_intent.is_some() {
+                return Err(e); // No forced removal in the restricted profile.
+            }
             // Roll back the successful `git worktree add` before surfacing the
             // git-crypt failure, so we never leave a half-initialized worktree.
             let _ = git::worktree_remove_force(&self.repo_root, &target_path);
@@ -520,8 +634,49 @@ impl Manager {
 
         let canon_path = dunce::canonicalize(&target_path).unwrap_or(target_path);
 
+        #[cfg(unix)]
+        if let Some(owner) = &self.owner_intent {
+            owner.validate()?;
+            if canon_path != owner.path
+                || crate::restricted::DirectoryIdentity::capture(&canon_path)?.path != owner.path
+                || !git::run_worktree_list(&self.repo_root, &self.capabilities)?
+                    .iter()
+                    .any(|wt| {
+                        wt.path == canon_path
+                            && wt.branch == branch
+                            && wt.state == WorktreeState::Locked
+                            && wt.base_commit == base_commit
+                    })
+            {
+                return Err(WorktreeError::StateCorrupted{reason:"Owned materialized worktree does not match locked creation intent; retained".into()});
+            }
+        }
+
         // Persist Active state to state.json
         self.with_state(|s| {
+            #[cfg(unix)]
+            if let Some(owner) = &owner_record {
+                let entry = s.active_worktrees.get(&branch).ok_or_else(|| {
+                    WorktreeError::StateCorrupted {
+                        reason: "Owned Creating entry disappeared; retained".into(),
+                    }
+                })?;
+                if entry.state != WorktreeState::Creating
+                    || entry.path != canon_path.to_string_lossy()
+                    || entry.base_commit != base_commit
+                    || entry.session_uuid != session_uuid
+                    || entry.extra.get(crate::restricted::OWNER_KEY)
+                        != Some(&serde_json::to_value(owner).map_err(|e| {
+                            WorktreeError::StateCorrupted {
+                                reason: e.to_string(),
+                            }
+                        })?)
+                {
+                    return Err(WorktreeError::StateCorrupted {
+                        reason: "Owned Creating evidence changed; retained".into(),
+                    });
+                }
+            }
             if let Some(entry) = s.active_worktrees.get_mut(&branch) {
                 entry.state = final_state.clone();
                 entry.path = canon_path.to_string_lossy().to_string();

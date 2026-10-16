@@ -9,6 +9,8 @@ pub mod lock;
 pub mod manager;
 pub mod platform;
 pub mod ports;
+#[cfg(unix)]
+pub mod restricted;
 pub mod state;
 pub mod types;
 pub mod util;
