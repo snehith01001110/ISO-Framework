@@ -24,6 +24,11 @@ iso-code fixes all of these with a single shared library.
 iso-code = "0.2"
 ```
 
+Default features `lifecycle` (`attach`, `delete`, `gc`) and `adapters`
+(`DefaultAdapter`, `ShellCommandAdapter`) can be turned off with
+`default-features = false` when only creation and the owned-worktree profile
+are needed.
+
 CLI:
 ```text
 cargo install iso-code-cli

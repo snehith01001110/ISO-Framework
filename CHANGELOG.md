@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which never create the lock's parent and validate the caller's directory
   identity around every attempt.
 - `SetupEnvironment`, carried in `SetupContext::environment`.
+- Default-on Cargo features `lifecycle` (`Manager::attach`, `delete` and `gc`)
+  and `adapters` (`DefaultAdapter`, `ShellCommandAdapter`). Embedders that
+  only create owned worktrees can turn default features off.
 
 ### Changed
 

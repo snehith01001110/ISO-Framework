@@ -1,6 +1,7 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "lifecycle", doc = include_str!("../README.md"))]
 
 pub mod adapter;
+#[cfg(feature = "adapters")]
 pub mod adapters;
 pub mod error;
 pub mod git;
@@ -17,6 +18,7 @@ pub mod util;
 
 // Re-export all public types at the crate root
 pub use adapter::{EcosystemAdapter, SetupContext, SetupEnvironment};
+#[cfg(feature = "adapters")]
 pub use adapters::{DefaultAdapter, ShellCommandAdapter};
 pub use error::WorktreeError;
 pub use manager::Manager;

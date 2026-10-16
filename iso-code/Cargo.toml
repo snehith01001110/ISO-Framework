@@ -15,6 +15,9 @@ keywords = ["git", "worktree", "ai", "mcp", "safety"]
 categories = ["development-tools", "filesystem"]
 
 [features]
+default = ["lifecycle", "adapters"]
+lifecycle = []
+adapters = []
 conflict-detection = []
 windows = ["junction"]
 
@@ -39,3 +42,43 @@ libc = "0.2.185"
 tempfile = "3.27.0"
 proptest = "1"
 assert_matches = "1"
+
+[[test]]
+name = "concurrency"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "guards_matrix"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "regression"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "setup_environment"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "shell_command_adapter"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "stress_create_delete"
+required-features = ["lifecycle", "adapters"]
+
+[[test]]
+name = "stress_gc_orphans"
+required-features = ["lifecycle", "adapters"]
+
+[[example]]
+name = "basic"
+required-features = ["lifecycle", "adapters"]
+
+[[example]]
+name = "custom_config"
+required-features = ["lifecycle", "adapters"]
+
+[[example]]
+name = "gc"
+required-features = ["lifecycle", "adapters"]

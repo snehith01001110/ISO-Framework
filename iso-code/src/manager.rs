@@ -4,24 +4,25 @@ use crate::adapter::{EcosystemAdapter, SetupContext, SetupEnvironment};
 use crate::error::WorktreeError;
 use crate::git;
 use crate::guards;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lifecycle", target_os = "macos"))]
 use crate::platform;
 use crate::ports;
 use crate::state::{self, ActiveWorktreeEntry};
+#[cfg(feature = "lifecycle")]
+use crate::types::{AttachOptions, DeleteOptions, GcOptions, GcReport};
 use crate::types::{
-    AttachOptions, Config, CopyOutcome, CreateOptions, DeleteOptions, GcOptions, GcReport,
-    GitCapabilities, PortLease, WorktreeHandle, WorktreeState,
+    Config, CopyOutcome, CreateOptions, GitCapabilities, PortLease, WorktreeHandle, WorktreeState,
 };
 use crate::util;
 
 /// Check if a PID is alive via kill(pid, 0) on Unix.
-#[cfg(unix)]
+#[cfg(all(feature = "lifecycle", unix))]
 fn is_pid_alive(pid: u32) -> bool {
     // SAFETY: kill(pid, 0) just checks existence, sends no signal.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(feature = "lifecycle", not(unix)))]
 fn is_pid_alive(_pid: u32) -> bool {
     true // Conservative: assume alive on non-Unix
 }
@@ -32,7 +33,7 @@ fn calculate_dir_size(path: &Path) -> u64 {
     util::dir_size_skipping_git([path].iter().copied())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lifecycle", target_os = "macos"))]
 fn remove_ds_store_files_before_git_remove(path: &Path) {
     if let Err(e) = platform::remove_ds_store_files(path) {
         eprintln!(
@@ -42,7 +43,7 @@ fn remove_ds_store_files_before_git_remove(path: &Path) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "lifecycle", not(target_os = "macos")))]
 fn remove_ds_store_files_before_git_remove(_path: &Path) {}
 
 /// Core worktree lifecycle manager. Entry point for all iso-code operations.
@@ -502,9 +503,6 @@ impl Manager {
             if self.owner_intent.is_some() {
                 return Err(e); // Creating evidence and partial artifacts remain.
             }
-            // git worktree add may leave a half-created directory behind.
-            // Scrub it directly — calling `git worktree remove` on a path that
-            // was never registered would itself fail.
             // Never recursively remove a path after a failed add: another owner may have created it.
             // Clean up the Creating entry from state.json
             if let Err(se) = self.with_state(|s| {
@@ -711,6 +709,7 @@ impl Manager {
     /// `active_worktrees` the existing handle is returned (idempotent). If a
     /// matching entry exists in `stale_worktrees`, its port and session_uuid
     /// are recovered.
+    #[cfg(feature = "lifecycle")]
     pub fn attach(
         &self,
         path: impl AsRef<Path>,
@@ -872,6 +871,7 @@ impl Manager {
     ///
     /// Once the checks pass, the entry transitions to `Deleting`, `git worktree
     /// remove` runs, and the entry is finally cleared from state.json.
+    #[cfg(feature = "lifecycle")]
     pub fn delete(
         &self,
         handle: &WorktreeHandle,
@@ -960,6 +960,7 @@ impl Manager {
     /// preserved, regardless of `options.force`. Evicted entries are moved to
     /// `stale_worktrees` so their metadata can be recovered — `gc()` never
     /// silently drops state.
+    #[cfg(feature = "lifecycle")]
     pub fn gc(&self, options: GcOptions) -> Result<GcReport, WorktreeError> {
         let max_age_days = options.max_age_days.unwrap_or(self.config.gc_max_age_days);
 
@@ -1316,7 +1317,7 @@ impl Manager {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lifecycle", feature = "adapters"))]
 mod tests {
     use super::*;
     use std::process::Command;

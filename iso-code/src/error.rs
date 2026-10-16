@@ -115,7 +115,7 @@ pub enum WorktreeError {
         exit_code: i32,
     },
 
-    #[error("state file corrupted: {reason} — rebuild from git worktree list")]
+    #[error("state file corrupted: {reason}")]
     StateCorrupted { reason: String },
 
     #[error("circuit breaker open: {consecutive_failures} consecutive git failures")]

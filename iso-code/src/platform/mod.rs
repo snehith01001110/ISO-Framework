@@ -5,14 +5,14 @@ use crate::types::{CopyOutcome, ReflinkMode};
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lifecycle", target_os = "macos"))]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
 /// Remove Finder metadata files that can make `git worktree remove` treat an
 /// otherwise clean macOS worktree as non-empty.
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lifecycle", target_os = "macos"))]
 pub(crate) fn remove_ds_store_files(root: &Path) -> Result<usize, std::io::Error> {
     macos::remove_ds_store_files(root)
 }

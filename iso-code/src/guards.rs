@@ -469,6 +469,7 @@ pub(crate) fn run_pre_create_guards(
 
 // ── Pre-Delete Guards ──────────────────────────────────────────────────
 
+#[cfg(feature = "lifecycle")]
 /// Reject deletions that would unmount the caller's current working directory
 /// or any of its ancestors — doing so would leave the calling shell stranded
 /// in a directory that no longer exists.
@@ -484,6 +485,7 @@ pub(crate) fn check_not_cwd(path: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
+#[cfg(feature = "lifecycle")]
 /// Pre-delete guard 2: No uncommitted changes.
 /// Runs `git -C <path> status --porcelain`.
 pub(crate) fn check_no_uncommitted_changes(path: &Path) -> Result<(), WorktreeError> {
@@ -511,18 +513,19 @@ pub(crate) fn check_no_uncommitted_changes(path: &Path) -> Result<(), WorktreeEr
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "lifecycle", target_os = "macos"))]
 fn is_ignorable_macos_metadata_status(line: &str) -> bool {
     let path = line.get(3..).unwrap_or(line).trim();
     path.split(" -> ")
         .any(|p| p == ".DS_Store" || p.ends_with("/.DS_Store"))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "lifecycle", not(target_os = "macos")))]
 fn is_ignorable_macos_metadata_status(_line: &str) -> bool {
     false
 }
 
+#[cfg(feature = "lifecycle")]
 /// Detect the primary branch name.
 /// Runs `git symbolic-ref refs/remotes/origin/HEAD`, strips prefix.
 /// Falls back to "main" then "master".
@@ -557,6 +560,7 @@ fn detect_primary_branch(repo: &Path) -> String {
     "master".to_string()
 }
 
+#[cfg(feature = "lifecycle")]
 /// Check if the repository is shallow.
 fn is_shallow_repo(repo: &Path) -> bool {
     let output = Command::new("git")
@@ -571,6 +575,7 @@ fn is_shallow_repo(repo: &Path) -> bool {
     false
 }
 
+#[cfg(feature = "lifecycle")]
 /// Five-step unmerged-commit decision tree used before delete.
 ///
 /// Classifies the branch against its upstream and integration branches to
@@ -683,6 +688,7 @@ pub(crate) fn five_step_unmerged_check(
     Ok(())
 }
 
+#[cfg(feature = "lifecycle")]
 /// Pre-delete guard 3: Worktree not locked.
 pub(crate) fn check_not_locked(handle: &WorktreeHandle) -> Result<(), WorktreeError> {
     if handle.state == WorktreeState::Locked {
@@ -691,7 +697,7 @@ pub(crate) fn check_not_locked(handle: &WorktreeHandle) -> Result<(), WorktreeEr
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lifecycle", feature = "adapters"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;
