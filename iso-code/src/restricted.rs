@@ -671,6 +671,43 @@ mod directory_identity_tests {
         assert!(recorded.validate().is_err());
         assert!(renumbered.validate().is_err());
     }
+
+    #[test]
+    fn an_owner_intent_is_the_same_whatever_its_directories_device_numbers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = |name: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(&path).unwrap();
+            DirectoryIdentity::capture(&path).unwrap()
+        };
+        let intent = OwnerIntent {
+            version: 1,
+            session_id: uuid::Uuid::new_v4().to_string(),
+            project_id: uuid::Uuid::new_v4().to_string(),
+            data: dir("data"),
+            root: dir("repo"),
+            common: dir("repo/.git"),
+            path: root.join("data/workspaces/x"),
+            branch: "atlas/x".into(),
+            extra: HashMap::new(),
+        };
+        let mut renumbered = intent.clone();
+        for identity in [
+            &mut renumbered.data,
+            &mut renumbered.root,
+            &mut renumbered.common,
+        ] {
+            identity.device = identity.device.wrapping_add(2);
+        }
+        assert!(intent.same_owner(&renumbered) && renumbered.same_owner(&intent));
+        let mut other = renumbered.clone();
+        other.root.inode += 1;
+        assert!(!intent.same_owner(&other));
+        let mut other = renumbered.clone();
+        other.branch = "atlas/y".into();
+        assert!(!intent.same_owner(&other));
+    }
 }
 
 /// Frozen preparing intent. The private data directory is part of ownership.
@@ -708,6 +745,21 @@ impl OwnerIntent {
         };
         value.validate()?;
         Ok(value)
+    }
+    /// Whether `other` is the same intent: every field equal, and its data,
+    /// root and common directories the same directories (`same_directory`:
+    /// path and inode), whatever their volume's device number now. A fresh
+    /// capture and a stored intent agree after a restart renumbered the volume.
+    pub fn same_owner(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.session_id == other.session_id
+            && self.project_id == other.project_id
+            && self.data.same_directory(&other.data)
+            && self.root.same_directory(&other.root)
+            && self.common.same_directory(&other.common)
+            && self.path == other.path
+            && self.branch == other.branch
+            && self.extra == other.extra
     }
     pub fn validate(&self) -> Result<(), WorktreeError> {
         if self.version != 1
@@ -1122,7 +1174,7 @@ pub fn created_owner(intent: &OwnerIntent) -> Result<OwnerRecord, WorktreeError>
             .clone(),
     )
     .map_err(|e| invalid(e.to_string()))?;
-    if record.intent != *intent
+    if !record.intent.same_owner(intent)
         || entry.state != crate::types::WorktreeState::Locked
         || entry.path != intent.path.to_string_lossy()
         || entry.base_commit != record.base_commit
