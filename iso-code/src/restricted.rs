@@ -626,15 +626,50 @@ impl DirectoryIdentity {
             extra: HashMap::new(),
         })
     }
+    /// The directory at `path` is still this one: the same inode at the same
+    /// path. The device number is kept as information only: macOS numbers a
+    /// volume when it mounts it, so the same folder's number can change after a
+    /// restart or an update (the volumes mounting in another order). A
+    /// replacement at the path, a moved or restored folder, has another inode.
     pub fn validate(&self) -> Result<(), WorktreeError> {
         let current = Self::capture(&self.path)?;
-        if current.path != self.path || current.device != self.device || current.inode != self.inode
-        {
+        if !self.same_directory(&current) {
             return Err(invalid(
                 "Owned directory identity changed; artifacts retained",
             ));
         }
         Ok(())
+    }
+    /// Whether `other` names the same directory: path and inode, whatever the
+    /// volume's device number now.
+    pub fn same_directory(&self, other: &Self) -> bool {
+        self.path == other.path && self.inode == other.inode
+    }
+}
+
+#[cfg(test)]
+mod directory_identity_tests {
+    use super::*;
+
+    #[test]
+    fn a_volume_renumbered_after_a_restart_keeps_the_identity_and_a_replacement_doesnt() {
+        let temp = tempfile::tempdir().unwrap();
+        // Restricted paths are opened without following links (`/var` is one).
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("repo");
+        fs::create_dir(&dir).unwrap();
+        let recorded = DirectoryIdentity::capture(&dir).unwrap();
+        // The same folder after macOS numbered its volume differently.
+        let mut renumbered = recorded.clone();
+        renumbered.device = renumbered.device.wrapping_add(2);
+        renumbered.validate().unwrap();
+        // A folder replaced at the same path has another inode.
+        fs::remove_dir(&dir).unwrap();
+        let keep = root.join("keep");
+        fs::create_dir(&keep).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(recorded.validate().is_err());
+        assert!(renumbered.validate().is_err());
     }
 }
 
