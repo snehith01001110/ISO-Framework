@@ -56,6 +56,110 @@ mod tests {
         .unwrap();
         (tmp, owner)
     }
+    fn owned_entry(
+        intent: &OwnerIntent,
+        state: crate::types::WorktreeState,
+    ) -> crate::state::ActiveWorktreeEntry {
+        let mut stored = intent.clone();
+        stored
+            .extra
+            .insert("created_detail".into(), serde_json::json!(1));
+        let record = OwnerRecord {
+            intent: stored,
+            base_commit: "a".repeat(40),
+        };
+        let now = chrono::Utc::now();
+        crate::state::ActiveWorktreeEntry {
+            path: intent.path.to_string_lossy().into_owned(),
+            branch: intent.branch.clone(),
+            base_commit: record.base_commit.clone(),
+            state,
+            created_at: now,
+            last_activity: Some(now),
+            creator_pid: 1,
+            creator_name: "Atlas".into(),
+            session_uuid: intent.session_id.clone(),
+            adapter: None,
+            setup_complete: false,
+            port: None,
+            extra: HashMap::from([(OWNER_KEY.into(), serde_json::to_value(&record).unwrap())]),
+        }
+    }
+    #[test]
+    fn forget_owned_drops_this_owners_entry_in_any_state_once_its_folder_is_gone() {
+        use crate::types::WorktreeState;
+        for state in [WorktreeState::Locked, WorktreeState::Creating] {
+            let (_tmp, owner) = fixture();
+            // No state home yet: nothing to forget, and none is created.
+            assert!(!forget_owned(&owner, || Ok(())).unwrap());
+            assert!(!owner.common.path.join("atlas-iso").exists());
+            let store = Store::open(&owner).unwrap();
+            let other = OwnerIntent::capture(
+                &uuid::Uuid::new_v4().to_string(),
+                &owner.project_id,
+                &owner.data.path,
+                &owner.root.path,
+                &owner.common.path,
+            )
+            .unwrap();
+            store
+                .update(|s| {
+                    for intent in [&owner, &other] {
+                        s.active_worktrees
+                            .insert(intent.branch.clone(), owned_entry(intent, state.clone()));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            // Anything at the workspace's path keeps the entry.
+            fs::create_dir(&owner.path).unwrap();
+            assert!(forget_owned(&owner, || Ok(())).is_err());
+            assert_eq!(store.read().unwrap().active_worktrees.len(), 2);
+            fs::remove_dir(&owner.path).unwrap();
+            // A failing caller check keeps it too.
+            assert!(forget_owned(&owner, || Err(invalid("lock lost"))).is_err());
+            assert_eq!(store.read().unwrap().active_worktrees.len(), 2);
+            assert!(forget_owned(&owner, || Ok(())).unwrap());
+            let left = store.read().unwrap().active_worktrees;
+            assert_eq!(left.keys().collect::<Vec<_>>(), vec![&other.branch]);
+            // Repeating it changes nothing.
+            assert!(!forget_owned(&owner, || Ok(())).unwrap());
+            assert_eq!(store.read().unwrap().active_worktrees.len(), 1);
+        }
+    }
+    #[test]
+    fn forget_owned_refuses_an_entry_of_another_owner() {
+        let (_tmp, owner) = fixture();
+        let store = Store::open(&owner).unwrap();
+        // The same branch name, recorded by a Noon with another data folder.
+        let elsewhere = owner.data.path.parent().unwrap().join("other-data");
+        fs::create_dir_all(elsewhere.join("workspaces")).unwrap();
+        let mut foreign = owner.clone();
+        foreign.data = DirectoryIdentity::capture(&elsewhere).unwrap();
+        foreign.path = elsewhere.join("workspaces").join(&owner.session_id);
+        let entry = owned_entry(&foreign, crate::types::WorktreeState::Locked);
+        store
+            .update(|s| {
+                s.active_worktrees.insert(owner.branch.clone(), entry);
+                Ok(())
+            })
+            .unwrap();
+        assert!(forget_owned(&owner, || Ok(())).is_err());
+        assert_eq!(store.read().unwrap().active_worktrees.len(), 1);
+        // An entry with no owner record at all is not this owner's either.
+        store
+            .update(|s| {
+                s.active_worktrees
+                    .get_mut(&owner.branch)
+                    .unwrap()
+                    .extra
+                    .remove(OWNER_KEY);
+                Ok(())
+            })
+            .unwrap();
+        assert!(forget_owned(&owner, || Ok(())).is_err());
+        assert_eq!(store.read().unwrap().active_worktrees.len(), 1);
+    }
     #[test]
     fn owner_roundtrip_preserves_unknown_fields_and_legacy_separation() {
         let (_tmp, mut intent) = fixture();
@@ -1435,6 +1539,69 @@ pub fn forget_cleaned(
             Ok(())
         },
         validate,
+    )?;
+    Ok(true)
+}
+
+/// After the owner discarded a workspace, or found that its folder is gone:
+/// drop the entry this intent owns, whatever its lifecycle state (Locked,
+/// or Creating after an interrupted creation). Caller holds the common
+/// operation lock. Nothing is forgotten while anything exists at the
+/// workspace's path. Returns false when the entry (or the whole state home)
+/// is already gone, so an interrupted forget can be repeated. An entry of
+/// another owner, path or branch is refused and retained; no other entry is
+/// touched.
+pub fn forget_owned(
+    intent: &OwnerIntent,
+    validate: impl Fn() -> Result<(), WorktreeError>,
+) -> Result<bool, WorktreeError> {
+    intent.validate()?;
+    let absent = || match fs::symlink_metadata(&intent.path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(WorktreeError::from(error)),
+        Ok(_) => Err(invalid("The workspace folder exists; entry retained")),
+    };
+    absent()?;
+    match fs::symlink_metadata(intent.common.path.join("atlas-iso")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let store = Store::open_inner(intent, false)?;
+    if !store.read()?.active_worktrees.contains_key(&intent.branch) {
+        return Ok(false);
+    }
+    store.update_checked(
+        |state| {
+            let entry = state
+                .active_worktrees
+                .get(&intent.branch)
+                .ok_or_else(|| invalid("Owned entry disappeared during forget; retained"))?;
+            let record: OwnerRecord = serde_json::from_value(
+                entry
+                    .extra
+                    .get(OWNER_KEY)
+                    .ok_or_else(|| invalid("Entry has no owner; retained"))?
+                    .clone(),
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+            // The stored intent may carry fields of its creation; the rest
+            // must be this owner's.
+            let mut comparable = intent.clone();
+            comparable.extra = record.intent.extra.clone();
+            if !record.intent.same_owner(&comparable)
+                || entry.path != intent.path.to_string_lossy()
+                || entry.branch != intent.branch
+            {
+                return Err(invalid("Entry belongs to another owner; retained"));
+            }
+            state.active_worktrees.remove(&intent.branch);
+            Ok(())
+        },
+        || {
+            absent()?;
+            validate()
+        },
     )?;
     Ok(true)
 }

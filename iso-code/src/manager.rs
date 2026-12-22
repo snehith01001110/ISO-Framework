@@ -316,6 +316,11 @@ impl Manager {
             creator_name: "Atlas".into(),
             offline: true,
             lock_timeout_ms: 5000,
+            // The owner frees its own workspaces and answers for how many it
+            // keeps. The default limit counts every worktree of the
+            // repository, the user's own included, so it could refuse an owner
+            // that held none. The free-disk guard still applies.
+            max_worktrees: usize::MAX,
             ..Config::default()
         };
         let store = crate::restricted::Store::open(&owner)?;
