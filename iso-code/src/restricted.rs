@@ -88,6 +88,27 @@ mod tests {
         assert_eq!(handle.path, owner.path);
         assert!(owner.path.join(".git").exists());
     }
+    #[test]
+    fn a_disk_check_counts_what_was_written_since() {
+        let (_tmp, owner) = fixture();
+        let space = |available| crate::util::FilesystemSpace {
+            total: 1000,
+            available,
+        };
+        let checked = DiskChecked::new(&owner, 600, Some(400));
+        assert!(checked.still_within(Some(&space(400)), 90));
+        assert!(
+            checked.still_within(Some(&space(500)), 90),
+            "space came free"
+        );
+        assert!(checked.still_within(Some(&space(100)), 90));
+        assert!(
+            !checked.still_within(Some(&space(99)), 90),
+            "301 written since"
+        );
+        assert!(!checked.still_within(None, 90));
+        assert!(!DiskChecked::new(&owner, 0, None).still_within(Some(&space(400)), 90));
+    }
     fn owned_entry(
         intent: &OwnerIntent,
         state: crate::types::WorktreeState,
@@ -849,13 +870,35 @@ mod directory_identity_tests {
 /// Shows that the aggregate disk limit was checked for one owned worktree
 /// ([`Manager::check_owned_disk`](crate::Manager::check_owned_disk)). Only that makes one.
 #[derive(Debug)]
-pub struct DiskChecked(OwnerIntent);
+pub struct DiskChecked {
+    owner: OwnerIntent,
+    /// The most the worktrees used then, and what was free.
+    bytes: u64,
+    available: Option<u64>,
+}
 impl DiskChecked {
-    pub(crate) fn new(owner: &OwnerIntent) -> Self {
-        Self(owner.clone())
+    pub(crate) fn new(owner: &OwnerIntent, bytes: u64, available: Option<u64>) -> Self {
+        Self {
+            owner: owner.clone(),
+            bytes,
+            available,
+        }
     }
     pub(crate) fn is_for(&self, owner: &OwnerIntent) -> bool {
-        self.0 == *owner
+        self.owner == *owner
+    }
+    /// Whether the worktrees are within the limit even if they took all the space that
+    /// went since the check. False when that can't be told.
+    pub(crate) fn still_within(
+        &self,
+        space: Option<&crate::util::FilesystemSpace>,
+        percent: u8,
+    ) -> bool {
+        let (Some(space), Some(available)) = (space, self.available) else {
+            return false;
+        };
+        let grown = available.saturating_sub(space.available);
+        crate::guards::within_threshold(self.bytes.saturating_add(grown), space.total, percent)
     }
 }
 

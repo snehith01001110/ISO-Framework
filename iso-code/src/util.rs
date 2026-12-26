@@ -24,6 +24,15 @@ struct Pending {
     reading: usize,
 }
 
+/// One folder being read. Dropped also by a walker that panics, so the others end.
+struct Reading<'a>(&'a Mutex<Pending>, &'a Condvar);
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        locked(self.0).reading -= 1;
+        self.1.notify_all();
+    }
+}
+
 /// Sum allocated space under `roots`, skipping hidden descendants including `.git`.
 /// Directory symlinks inside the roots are not traversed. Hardlinks are
 /// deduplicated across roots by `(dev, ino)` on Unix.
@@ -86,6 +95,7 @@ fn walk(pending: &Mutex<Pending>, changed: &Condvar, seen: &Mutex<HashSet<(u64, 
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
+        let _reading = Reading(pending, changed);
         let mut inner = Vec::new();
         for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().starts_with('.') {
@@ -108,11 +118,7 @@ fn walk(pending: &Mutex<Pending>, changed: &Condvar, seen: &Mutex<HashSet<(u64, 
                 total = total.saturating_add(file_size(&path, &metadata, seen));
             }
         }
-        let mut state = locked(pending);
-        state.folders.extend(inner);
-        state.reading -= 1;
-        drop(state);
-        changed.notify_all();
+        locked(pending).folders.extend(inner);
     }
 }
 

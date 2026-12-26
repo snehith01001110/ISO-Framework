@@ -235,14 +235,16 @@ pub(crate) fn check_submodule_context(repo: &Path) -> Result<bool, WorktreeError
 ///   * `max_bytes` — hard cap on aggregate worktree bytes (Config.max_total_disk_bytes).
 ///   * `threshold_percent` — refuse if aggregate usage exceeds this percentage
 ///     of the filesystem capacity hosting `target_path` (Config.disk_threshold_percent).
+///
+/// Returns the most the worktrees use: their files, or all that is used there.
 pub(crate) fn check_total_disk_usage(
     worktrees: &[WorktreeHandle],
     target_path: &Path,
     max_bytes: Option<u64>,
     threshold_percent: Option<u8>,
-) -> Result<(), WorktreeError> {
+) -> Result<u64, WorktreeError> {
     if max_bytes.is_none() && threshold_percent.is_none() {
-        return Ok(());
+        return Ok(0);
     }
 
     let space = threshold_percent.and_then(|_| crate::util::filesystem_space(target_path));
@@ -251,7 +253,7 @@ pub(crate) fn check_total_disk_usage(
     if let (None, Some(pct), Some(space)) = (max_bytes, threshold_percent, &space) {
         let used = space.total.saturating_sub(space.available);
         if within_threshold(used, space.total, pct) && on_one_filesystem(worktrees, target_path) {
-            return Ok(());
+            return Ok(used);
         }
     }
 
@@ -272,11 +274,11 @@ pub(crate) fn check_total_disk_usage(
         }
     }
 
-    Ok(())
+    Ok(total_bytes)
 }
 
 /// Whether `bytes` is within `percent` of `capacity`. An unknown capacity limits nothing.
-fn within_threshold(bytes: u64, capacity: u64, percent: u8) -> bool {
+pub(crate) fn within_threshold(bytes: u64, capacity: u64, percent: u8) -> bool {
     capacity == 0 || bytes <= capacity.saturating_mul(u64::from(percent)) / 100
 }
 
@@ -921,7 +923,9 @@ mod tests {
         std::fs::write(dir.path().join("file"), vec![1; 100_000]).unwrap();
         let worktrees = [handle_at(dir.path())];
         let check = |percent| check_total_disk_usage(&worktrees, dir.path(), None, Some(percent));
-        assert!(check(100).is_ok());
+        // Within the percentage nothing is read: the answer is all that is used there.
+        let walked = crate::util::dir_size_skipping_git([dir.path()]);
+        assert!(check(100).unwrap() > walked);
         assert!(matches!(
             check(0),
             Err(WorktreeError::AggregateDiskLimitExceeded)

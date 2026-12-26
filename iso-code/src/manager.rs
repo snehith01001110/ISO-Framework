@@ -323,17 +323,20 @@ impl Manager {
     ) -> Result<crate::restricted::DiskChecked, WorktreeError> {
         owner.validate()?;
         let worktrees = git::run_worktree_list(&owner.root.path, &git::detect_git_version()?)?;
-        guards::check_total_disk_usage(
+        // Read first: what is written during the walk counts as growth.
+        let available = util::filesystem_space(&owner.path).map(|space| space.available);
+        let bytes = guards::check_total_disk_usage(
             &worktrees,
             &owner.path,
             None,
             Some(Config::default().disk_threshold_percent),
         )?;
-        Ok(crate::restricted::DiskChecked::new(owner))
+        Ok(crate::restricted::DiskChecked::new(owner, bytes, available))
     }
 
-    /// [`Manager::create_owned`] without its aggregate disk check, which `checked` shows was
-    /// made for this owner. Every other guard still runs, the free-space one included.
+    /// [`Manager::create_owned`], measuring the worktrees again only when what was written
+    /// to the disk since `checked`, by anyone, could take them over the limit: other
+    /// worktrees may have been created meanwhile. Every other guard runs as always.
     #[cfg(unix)]
     pub fn create_owned_checked(
         owner: crate::restricted::OwnerIntent,
@@ -344,7 +347,9 @@ impl Manager {
                 reason: "The disk check was made for another owned worktree".into(),
             });
         }
-        Self::create_owned_with(owner, true)
+        let space = util::filesystem_space(&owner.path);
+        let within = checked.still_within(space.as_ref(), Config::default().disk_threshold_percent);
+        Self::create_owned_with(owner, within)
     }
 
     #[cfg(unix)]
