@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Manager::check_owned_disk` and `Manager::create_owned_checked` (Unix): an
+  owner checks the aggregate disk limit before it takes its own lock.
+
+### Changed
+
+- The aggregate disk limit no longer reads the worktrees' files when the whole
+  filesystem's use is within `disk_threshold_percent`, and reads them with
+  several threads when it must.
+
 ## [0.2.0] - 2026-10-16
 
 ### Added

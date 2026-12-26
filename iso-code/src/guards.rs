@@ -80,7 +80,8 @@ pub(crate) fn check_not_nested_worktree(
     let canon_candidate = if candidate.exists() {
         crate::util::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
     } else if let Some(parent) = candidate.parent() {
-        let canon_parent = crate::util::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent =
+            crate::util::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         if let Some(file_name) = candidate.file_name() {
             canon_parent.join(file_name)
         } else {
@@ -90,10 +91,12 @@ pub(crate) fn check_not_nested_worktree(
         candidate.to_path_buf()
     };
 
-    let canon_repo = crate::util::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_repo =
+        crate::util::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
 
     for wt in existing {
-        let canon_existing = crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+        let canon_existing =
+            crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
 
         // Skip the primary worktree (the repo root itself). The primary worktree is
         // always at the repo root and all worktree paths are naturally "inside" it.
@@ -242,6 +245,16 @@ pub(crate) fn check_total_disk_usage(
         return Ok(());
     }
 
+    let space = threshold_percent.and_then(|_| crate::util::filesystem_space(target_path));
+    // Worktrees can't use more of a filesystem than all of it that is used, so
+    // most disks need no walk, which reads every file of every worktree.
+    if let (None, Some(pct), Some(space)) = (max_bytes, threshold_percent, &space) {
+        let used = space.total.saturating_sub(space.available);
+        if within_threshold(used, space.total, pct) && on_one_filesystem(worktrees, target_path) {
+            return Ok(());
+        }
+    }
+
     let total_bytes =
         crate::util::dir_size_skipping_git(worktrees.iter().map(|wt| wt.path.as_path()));
 
@@ -252,17 +265,43 @@ pub(crate) fn check_total_disk_usage(
     }
 
     if let Some(pct) = threshold_percent {
-        if let Some(capacity) = crate::util::filesystem_capacity_bytes(target_path) {
-            if capacity > 0 {
-                let limit = capacity.saturating_mul(u64::from(pct)) / 100;
-                if total_bytes > limit {
-                    return Err(WorktreeError::AggregateDiskLimitExceeded);
-                }
+        if let Some(space) = space {
+            if !within_threshold(total_bytes, space.total, pct) {
+                return Err(WorktreeError::AggregateDiskLimitExceeded);
             }
         }
     }
 
     Ok(())
+}
+
+/// Whether `bytes` is within `percent` of `capacity`. An unknown capacity limits nothing.
+fn within_threshold(bytes: u64, capacity: u64, percent: u8) -> bool {
+    capacity == 0 || bytes <= capacity.saturating_mul(u64::from(percent)) / 100
+}
+
+/// Whether every worktree that exists is on the filesystem `target` will be on.
+#[cfg(unix)]
+fn on_one_filesystem(worktrees: &[WorktreeHandle], target: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(device) = target
+        .ancestors()
+        .find_map(|ancestor| std::fs::metadata(ancestor).ok())
+        .map(|metadata| metadata.dev())
+    else {
+        return false;
+    };
+    worktrees
+        .iter()
+        .all(|worktree| match std::fs::metadata(&worktree.path) {
+            Ok(metadata) => metadata.dev() == device,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        })
+}
+
+#[cfg(not(unix))]
+fn on_one_filesystem(_: &[WorktreeHandle], _: &Path) -> bool {
+    false
 }
 
 /// Guard 11 (Windows only): Junction target is not a network path.
@@ -381,12 +420,14 @@ pub(crate) fn run_pre_create_guards(
     // Locked worktrees absolutely count (they hold resources and can't be
     // evicted by gc). Orphaned/Broken/Deleted are about to be reaped or are
     // already gone, so they don't block new creation.
-    let canon_repo = crate::util::canonicalize(args.repo).unwrap_or_else(|_| args.repo.to_path_buf());
+    let canon_repo =
+        crate::util::canonicalize(args.repo).unwrap_or_else(|_| args.repo.to_path_buf());
     let active_count = args
         .existing_worktrees
         .iter()
         .filter(|wt| {
-            let canon_path = crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+            let canon_path =
+                crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
             canon_path != canon_repo
                 && !matches!(
                     wt.state,
@@ -856,6 +897,43 @@ mod tests {
             result.unwrap_err(),
             WorktreeError::WorktreeLocked { .. }
         ));
+    }
+
+    fn handle_at(path: &Path) -> WorktreeHandle {
+        WorktreeHandle::new(
+            path.to_path_buf(),
+            "b".into(),
+            "a".repeat(40),
+            WorktreeState::Active,
+            String::new(),
+            0,
+            "test".into(),
+            None,
+            true,
+            None,
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn a_percentage_limits_what_the_worktrees_use() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("file"), vec![1; 100_000]).unwrap();
+        let worktrees = [handle_at(dir.path())];
+        let check = |percent| check_total_disk_usage(&worktrees, dir.path(), None, Some(percent));
+        assert!(check(100).is_ok());
+        assert!(matches!(
+            check(0),
+            Err(WorktreeError::AggregateDiskLimitExceeded)
+        ));
+        assert!(within_threshold(90, 100, 90) && !within_threshold(91, 100, 90));
+        assert!(within_threshold(5, 0, 90), "an unknown capacity");
+        #[cfg(unix)]
+        {
+            assert!(on_one_filesystem(&worktrees, &dir.path().join("not/yet")));
+            let elsewhere = [handle_at(Path::new("/dev"))];
+            assert!(!on_one_filesystem(&elsewhere, dir.path()));
+        }
     }
 
     /// QA-G-010: with no max_bytes and no threshold, the aggregate-disk check passes trivially.

@@ -56,6 +56,38 @@ mod tests {
         .unwrap();
         (tmp, owner)
     }
+    #[test]
+    fn a_disk_check_serves_only_the_worktree_it_was_made_for() {
+        let (tmp, owner) = fixture();
+        let git = |arguments: &[&str]| {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&owner.root.path)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+        let other = OwnerIntent::capture(
+            &uuid::Uuid::new_v4().to_string(),
+            &owner.project_id,
+            &tmp.path().canonicalize().unwrap().join("data"),
+            &owner.root.path,
+            &owner.common.path,
+        )
+        .unwrap();
+        let checked = crate::Manager::check_owned_disk(&owner).unwrap();
+        assert!(!owner.common.path.join("atlas-iso").exists());
+        assert!(crate::Manager::create_owned_checked(other.clone(), checked).is_err());
+        assert!(!other.path.exists());
+        let checked = crate::Manager::check_owned_disk(&owner).unwrap();
+        let (handle, _) = crate::Manager::create_owned_checked(owner.clone(), checked).unwrap();
+        assert_eq!(handle.path, owner.path);
+        assert!(owner.path.join(".git").exists());
+    }
     fn owned_entry(
         intent: &OwnerIntent,
         state: crate::types::WorktreeState,
@@ -811,6 +843,19 @@ mod directory_identity_tests {
         let mut other = renumbered.clone();
         other.branch = "atlas/y".into();
         assert!(!intent.same_owner(&other));
+    }
+}
+
+/// Shows that the aggregate disk limit was checked for one owned worktree
+/// ([`Manager::check_owned_disk`](crate::Manager::check_owned_disk)). Only that makes one.
+#[derive(Debug)]
+pub struct DiskChecked(OwnerIntent);
+impl DiskChecked {
+    pub(crate) fn new(owner: &OwnerIntent) -> Self {
+        Self(owner.clone())
+    }
+    pub(crate) fn is_for(&self, owner: &OwnerIntent) -> bool {
+        self.0 == *owner
     }
 }
 

@@ -311,6 +311,47 @@ impl Manager {
     pub fn create_owned(
         owner: crate::restricted::OwnerIntent,
     ) -> Result<(WorktreeHandle, CopyOutcome), WorktreeError> {
+        Self::create_owned_with(owner, false)
+    }
+
+    /// Check the aggregate disk limit for `owner`'s worktree before the caller takes its
+    /// own lock. On a nearly full disk this reads every file of every worktree, which
+    /// would keep everyone else waiting for that lock. Nothing is written.
+    #[cfg(unix)]
+    pub fn check_owned_disk(
+        owner: &crate::restricted::OwnerIntent,
+    ) -> Result<crate::restricted::DiskChecked, WorktreeError> {
+        owner.validate()?;
+        let worktrees = git::run_worktree_list(&owner.root.path, &git::detect_git_version()?)?;
+        guards::check_total_disk_usage(
+            &worktrees,
+            &owner.path,
+            None,
+            Some(Config::default().disk_threshold_percent),
+        )?;
+        Ok(crate::restricted::DiskChecked::new(owner))
+    }
+
+    /// [`Manager::create_owned`] without its aggregate disk check, which `checked` shows was
+    /// made for this owner. Every other guard still runs, the free-space one included.
+    #[cfg(unix)]
+    pub fn create_owned_checked(
+        owner: crate::restricted::OwnerIntent,
+        checked: crate::restricted::DiskChecked,
+    ) -> Result<(WorktreeHandle, CopyOutcome), WorktreeError> {
+        if !checked.is_for(&owner) {
+            return Err(WorktreeError::StateCorrupted {
+                reason: "The disk check was made for another owned worktree".into(),
+            });
+        }
+        Self::create_owned_with(owner, true)
+    }
+
+    #[cfg(unix)]
+    fn create_owned_with(
+        owner: crate::restricted::OwnerIntent,
+        disk_checked: bool,
+    ) -> Result<(WorktreeHandle, CopyOutcome), WorktreeError> {
         owner.validate()?;
         let config = Config {
             home_override: Some(owner.common.path.join("atlas-iso")),
@@ -338,6 +379,7 @@ impl Manager {
         let options = CreateOptions {
             lock: true,
             lock_reason: Some("Atlas workspace: retain until explicitly reviewed".into()),
+            ignore_disk_limit: disk_checked,
             ..CreateOptions::default()
         };
         manager.create(&owner.branch, &owner.path, options)

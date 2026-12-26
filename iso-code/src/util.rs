@@ -3,66 +3,141 @@
 //! The .git-skipping, hardlink-deduped walk lives here so guards, Manager, and
 //! downstream crates (iso-code-mcp) all agree on what counts as "worktree bytes."
 
-use std::{fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Condvar, Mutex, MutexGuard},
+};
 
 #[cfg(windows)]
 pub(crate) use dunce::canonicalize;
 #[cfg(not(windows))]
 pub(crate) use std::fs::canonicalize;
 
+/// Threads that read folders for [`dir_size_skipping_git`].
+const WALKERS: usize = 4;
+
+/// The folders still to read, and how many are being read now.
+struct Pending {
+    folders: Vec<PathBuf>,
+    reading: usize,
+}
+
 /// Sum allocated space under `roots`, skipping hidden descendants including `.git`.
 /// Directory symlinks inside the roots are not traversed. Hardlinks are
 /// deduplicated across roots by `(dev, ino)` on Unix.
 /// Silently ignores missing roots so callers don't have to pre-filter.
 pub fn dir_size_skipping_git<'a, I: IntoIterator<Item = &'a Path>>(roots: I) -> u64 {
+    let seen = Mutex::new(HashSet::new());
     let mut total: u64 = 0;
-    #[cfg(unix)]
-    let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
-
-    let mut pending: Vec<_> = roots
-        .into_iter()
-        .filter(|root| root.file_name().and_then(|name| name.to_str()) != Some(".git"))
-        .map(|root| (root.to_path_buf(), true))
-        .collect();
-    while let Some((path, is_root)) = pending.pop() {
-        let Ok(entry) = fs::symlink_metadata(&path) else {
+    let mut folders = Vec::new();
+    for root in roots {
+        if root.file_name().and_then(|name| name.to_str()) == Some(".git") {
             continue;
-        };
-        let is_link = entry.is_symlink();
-        let metadata = if is_link {
-            let Ok(target) = fs::metadata(&path) else {
-                continue;
-            };
-            target
-        } else {
-            entry
-        };
-        if metadata.is_dir() && (is_root || !is_link) {
-            if let Ok(children) = fs::read_dir(&path) {
-                pending.extend(
-                    children
-                        .flatten()
-                        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-                        .map(|entry| (entry.path(), false)),
-                );
-            }
-        } else if metadata.is_file() {
-            #[cfg(unix)]
-            let bytes = {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() > 1 && !seen_inodes.insert((metadata.dev(), metadata.ino())) {
-                    continue;
-                }
-                metadata.blocks().saturating_mul(512)
-            };
-            #[cfg(windows)]
-            let bytes = filesize::file_real_size_fast(&path, &metadata).unwrap_or(metadata.len());
-            #[cfg(not(any(unix, windows)))]
-            let bytes = metadata.len();
-            total = total.saturating_add(bytes);
+        }
+        match fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => folders.push(root.to_path_buf()),
+            Ok(metadata) => total = total.saturating_add(file_size(root, &metadata, &seen)),
+            Err(_) => {}
         }
     }
+    let pending = Mutex::new(Pending {
+        folders,
+        reading: 0,
+    });
+    let changed = Condvar::new();
+    std::thread::scope(|scope| {
+        let walkers: Vec<_> = (0..WALKERS)
+            .map(|_| scope.spawn(|| walk(&pending, &changed, &seen)))
+            .collect();
+        for walker in walkers {
+            match walker.join() {
+                Ok(bytes) => total = total.saturating_add(bytes),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
     total
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One walker: reads folders until none is left and no other walker can add one.
+fn walk(pending: &Mutex<Pending>, changed: &Condvar, seen: &Mutex<HashSet<(u64, u64)>>) -> u64 {
+    let mut total: u64 = 0;
+    loop {
+        let folder = {
+            let mut state = locked(pending);
+            loop {
+                if let Some(folder) = state.folders.pop() {
+                    state.reading += 1;
+                    break folder;
+                }
+                if state.reading == 0 {
+                    return total;
+                }
+                state = changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+        let mut inner = Vec::new();
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                inner.push(path);
+                continue;
+            }
+            let metadata = if kind.is_symlink() {
+                fs::metadata(&path)
+            } else {
+                entry.metadata()
+            };
+            if let Ok(metadata) = metadata {
+                total = total.saturating_add(file_size(&path, &metadata, seen));
+            }
+        }
+        let mut state = locked(pending);
+        state.folders.extend(inner);
+        state.reading -= 1;
+        drop(state);
+        changed.notify_all();
+    }
+}
+
+/// A regular file's allocated bytes; 0 for anything else, or a hardlink already counted.
+#[cfg_attr(unix, allow(unused_variables))]
+fn file_size(path: &Path, metadata: &fs::Metadata, seen: &Mutex<HashSet<(u64, u64)>>) -> u64 {
+    if !metadata.is_file() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 && !locked(seen).insert((metadata.dev(), metadata.ino())) {
+            return 0;
+        }
+        metadata.blocks().saturating_mul(512)
+    }
+    #[cfg(windows)]
+    {
+        filesize::file_real_size_fast(path, metadata).unwrap_or(metadata.len())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        metadata.len()
+    }
 }
 
 /// Return the total capacity in bytes of the filesystem hosting `path`.
@@ -184,6 +259,25 @@ mod tests {
             dir_size_skipping_git([dir.path(), file.as_path()]),
             expected
         );
+    }
+
+    #[test]
+    fn dir_size_adds_up_many_nested_folders() {
+        let dir = TempDir::new().unwrap();
+        let mut expected = 0;
+        for a in 0..12 {
+            for b in 0..12 {
+                let folder = dir.path().join(format!("{a}/{b}/deep/er"));
+                fs::create_dir_all(&folder).unwrap();
+                let file = folder.join("file");
+                fs::write(&file, vec![1; 1000 * (b + 1)]).unwrap();
+                expected += dir_size_skipping_git([file.as_path()]);
+            }
+        }
+        assert!(expected > 0);
+        for _ in 0..20 {
+            assert_eq!(dir_size_skipping_git([dir.path()]), expected);
+        }
     }
 
     #[test]
