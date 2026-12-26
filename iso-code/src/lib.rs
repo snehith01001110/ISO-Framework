@@ -8,6 +8,7 @@ pub mod git;
 pub mod guards;
 pub mod lock;
 pub mod manager;
+#[cfg(feature = "copy")]
 pub mod platform;
 pub mod ports;
 #[cfg(unix)]

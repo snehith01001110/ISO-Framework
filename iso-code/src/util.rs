@@ -3,50 +3,63 @@
 //! The .git-skipping, hardlink-deduped walk lives here so guards, Manager, and
 //! downstream crates (iso-code-mcp) all agree on what counts as "worktree bytes."
 
-use std::path::Path;
+use std::{fs, path::Path};
 
 #[cfg(windows)]
 pub(crate) use dunce::canonicalize;
 #[cfg(not(windows))]
 pub(crate) use std::fs::canonicalize;
 
-/// Sum the real on-disk size of every file under `roots`, skipping any `.git/`
-/// subtree. Hardlinks are deduplicated per-walk by `(dev, ino)` on Unix.
+/// Sum allocated space under `roots`, skipping hidden descendants including `.git`.
+/// Directory symlinks inside the roots are not traversed. Hardlinks are
+/// deduplicated across roots by `(dev, ino)` on Unix.
 /// Silently ignores missing roots so callers don't have to pre-filter.
 pub fn dir_size_skipping_git<'a, I: IntoIterator<Item = &'a Path>>(roots: I) -> u64 {
     let mut total: u64 = 0;
     #[cfg(unix)]
     let mut seen_inodes: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
 
-    for root in roots {
-        if !root.exists() {
+    let mut pending: Vec<_> = roots
+        .into_iter()
+        .filter(|root| root.file_name().and_then(|name| name.to_str()) != Some(".git"))
+        .map(|root| (root.to_path_buf(), true))
+        .collect();
+    while let Some((path, is_root)) = pending.pop() {
+        let Ok(entry) = fs::symlink_metadata(&path) else {
             continue;
-        }
-        for entry in jwalk::WalkDir::new(root)
-            .process_read_dir(|_, _, _, children| {
-                children.retain(|child| {
-                    child
-                        .as_ref()
-                        .map(|e| e.file_name().to_string_lossy() != ".git")
-                        .unwrap_or(true)
-                });
-            })
-            .into_iter()
-            .flatten()
-        {
-            if let Ok(meta) = std::fs::metadata(entry.path()) {
-                if meta.is_file() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
-                            continue;
-                        }
-                    }
-                    total +=
-                        filesize::file_real_size_fast(entry.path(), &meta).unwrap_or(meta.len());
-                }
+        };
+        let is_link = entry.is_symlink();
+        let metadata = if is_link {
+            let Ok(target) = fs::metadata(&path) else {
+                continue;
+            };
+            target
+        } else {
+            entry
+        };
+        if metadata.is_dir() && (is_root || !is_link) {
+            if let Ok(children) = fs::read_dir(&path) {
+                pending.extend(
+                    children
+                        .flatten()
+                        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                        .map(|entry| (entry.path(), false)),
+                );
             }
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            let bytes = {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 && !seen_inodes.insert((metadata.dev(), metadata.ino())) {
+                    continue;
+                }
+                metadata.blocks().saturating_mul(512)
+            };
+            #[cfg(windows)]
+            let bytes = filesize::file_real_size_fast(&path, &metadata).unwrap_or(metadata.len());
+            #[cfg(not(any(unix, windows)))]
+            let bytes = metadata.len();
+            total = total.saturating_add(bytes);
         }
     }
     total
@@ -151,6 +164,26 @@ mod tests {
         let p = std::path::Path::new("/tmp/definitely-not-here-xyz-1234567890");
         let size = dir_size_skipping_git([p].iter().copied());
         assert_eq!(size, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_counts_allocated_blocks_once_without_following_directory_links() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let file = dir.path().join("visible");
+        fs::write(&file, vec![1; 8192]).unwrap();
+        fs::hard_link(&file, dir.path().join("hardlink")).unwrap();
+        fs::write(dir.path().join(".hidden"), vec![2; 16384]).unwrap();
+        fs::write(outside.path().join("external"), vec![3; 16384]).unwrap();
+        symlink(outside.path(), dir.path().join("external-link")).unwrap();
+
+        let expected = fs::metadata(&file).unwrap().blocks() * 512;
+        assert_eq!(
+            dir_size_skipping_git([dir.path(), file.as_path()]),
+            expected
+        );
     }
 
     #[test]

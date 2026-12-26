@@ -16,17 +16,17 @@ categories = ["development-tools", "filesystem"]
 
 [features]
 default = ["lifecycle", "adapters"]
-lifecycle = []
-adapters = []
+lifecycle = ["copy"]
+adapters = ["copy"]
+copy = ["dep:jwalk", "dep:reflink-copy"]
 conflict-detection = []
 windows = ["junction"]
 
 [dependencies]
 uuid = { version = "1", features = ["v4"] }
-reflink-copy = "0.1"
+reflink-copy = { version = "0.1", optional = true }
 junction = { version = "1", optional = true }
-jwalk = "0.8"
-filesize = "0.2"
+jwalk = { version = "0.8", optional = true }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,6 +37,7 @@ libc = "0.2.185"
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
 fd-lock = "4"
+filesize = "0.2"
 
 [target.'cfg(not(unix))'.dependencies]
 sysinfo = "0.37"
