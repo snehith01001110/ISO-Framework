@@ -16,7 +16,7 @@ categories = ["development-tools", "filesystem"]
 
 [features]
 default = ["lifecycle", "adapters"]
-lifecycle = ["copy"]
+lifecycle = ["copy", "dep:chrono"]
 adapters = ["copy"]
 copy = ["dep:jwalk", "dep:reflink-copy"]
 conflict-detection = []
@@ -30,7 +30,7 @@ jwalk = { version = "0.8", optional = true }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"], optional = true }
 sha2 = "0.10"
 libc = "0.2.185"
 
@@ -43,6 +43,7 @@ filesize = "0.2"
 sysinfo = "0.37"
 
 [dev-dependencies]
+chrono = { version = "0.4", features = ["serde"] }
 dunce = "1"
 tempfile = "3.27.0"
 proptest = "1"

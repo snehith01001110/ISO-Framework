@@ -8,6 +8,7 @@ use crate::guards;
 use crate::platform;
 use crate::ports;
 use crate::state::{self, ActiveWorktreeEntry};
+use crate::timestamp;
 #[cfg(feature = "lifecycle")]
 use crate::types::{AttachOptions, DeleteOptions, GcOptions, GcReport};
 use crate::types::{
@@ -122,7 +123,7 @@ impl Manager {
 
         // Drop leases whose TTL elapsed while we were absent.
         if let Err(e) = mgr.with_state(|s| {
-            let now = chrono::Utc::now();
+            let now = timestamp::now();
             ports::sweep_expired_leases(&mut s.port_leases, now);
             Ok(())
         }) {
@@ -246,7 +247,7 @@ impl Manager {
         // Reconcile: move state entries not in git to stale_worktrees, sweep leases
         let git_branches: std::collections::HashSet<String> =
             git_worktrees.iter().map(|wt| wt.branch.clone()).collect();
-        let now = chrono::Utc::now();
+        let now = timestamp::now();
 
         if let Err(e) = self.with_state(|s| {
             // Move orphaned state entries to stale.
@@ -279,10 +280,10 @@ impl Manager {
                             last_activity: entry.last_activity,
                             evicted_at: now,
                             eviction_reason: "reconciliation: not in git worktree list".to_string(),
-                            expires_at: now
-                                + chrono::Duration::days(i64::from(
-                                    self.config.stale_metadata_ttl_days,
-                                )),
+                            expires_at: timestamp::shift(
+                                now,
+                                i64::from(self.config.stale_metadata_ttl_days) * 86_400,
+                            ),
                             extra: std::collections::HashMap::new(),
                         },
                     );
@@ -428,7 +429,7 @@ impl Manager {
         };
 
         let session_uuid = uuid::Uuid::new_v4().to_string();
-        let created_at = chrono::Utc::now();
+        let created_at = timestamp::now();
         let creator_pid = std::process::id();
         #[cfg(unix)]
         let owner_record =
@@ -787,7 +788,7 @@ impl Manager {
             .map(|stale| (stale.session_uuid.clone(), stale.port))
             .unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), None));
 
-        let created_at = chrono::Utc::now();
+        let created_at = timestamp::now();
         let creator_pid = std::process::id();
 
         // EcosystemAdapter::setup() if requested
@@ -997,7 +998,7 @@ impl Manager {
         let mut evicted_entries: Vec<(PathBuf, Option<String>)> = Vec::new();
         let mut freed_bytes: u64 = 0;
 
-        let now = chrono::Utc::now();
+        let now = timestamp::now();
         let age_cutoff = now - chrono::Duration::days(i64::from(max_age_days));
 
         // Find orphans: worktrees that appear in git list but have broken state,
@@ -1096,7 +1097,7 @@ impl Manager {
         let removed_inputs = removed_entries.clone();
         if !options.dry_run || !evicted_inputs.is_empty() || !removed_inputs.is_empty() {
             if let Err(e) = self.with_state(|s| {
-                let now = chrono::Utc::now();
+                let now = timestamp::now();
                 let ttl_days = i64::from(self.config.stale_metadata_ttl_days);
 
                 // Helper: move an active_worktrees entry to stale_worktrees by
@@ -1236,7 +1237,7 @@ impl Manager {
         let branch_owned = branch.to_string();
         self.with_state(|s| match s.active_worktrees.get_mut(&branch_owned) {
             Some(entry) => {
-                entry.last_activity = Some(chrono::Utc::now());
+                entry.last_activity = Some(timestamp::now());
                 Ok(())
             }
             None => Err(WorktreeError::StateCorrupted {
@@ -1249,7 +1250,7 @@ impl Manager {
     /// Return the active port lease for a branch, if any.
     pub fn port_lease(&self, branch: &str) -> Option<PortLease> {
         let s = state::read_state(&self.repo_root, self.config.home_override.as_deref()).ok()?;
-        let now = chrono::Utc::now();
+        let now = timestamp::now();
         s.port_leases
             .get(branch)
             .filter(|l| !ports::is_lease_expired(l, now))
@@ -1302,7 +1303,7 @@ impl Manager {
     pub fn renew_port_lease(&self, branch: &str) -> Result<(), WorktreeError> {
         let branch_owned = branch.to_string();
         self.with_state(|s| {
-            let now = chrono::Utc::now();
+            let now = timestamp::now();
             match s.port_leases.get_mut(&branch_owned) {
                 Some(lease) if !ports::is_lease_expired(lease, now) => {
                     ports::renew_lease(lease);
@@ -1786,8 +1787,8 @@ mod tests {
                     branch: "in-flight-branch".to_string(),
                     base_commit: "a".repeat(40),
                     state: WorktreeState::Creating,
-                    created_at: chrono::Utc::now(),
-                    last_activity: Some(chrono::Utc::now()),
+                    created_at: timestamp::now(),
+                    last_activity: Some(timestamp::now()),
                     creator_pid: std::process::id(),
                     creator_name: "test".to_string(),
                     session_uuid: "uuid-in-flight".to_string(),
@@ -1836,7 +1837,7 @@ mod tests {
         // Backdate the worktree and mark the creator as dead.
         state::with_state(mgr.repo_root(), None, |s| {
             let entry = s.active_worktrees.get_mut(&handle.branch).unwrap();
-            entry.created_at = chrono::Utc::now() - chrono::Duration::days(30);
+            entry.created_at = timestamp::now() - chrono::Duration::days(30);
             entry.creator_pid = 99_999_999; // definitely-dead PID
             Ok(())
         })
@@ -1885,7 +1886,7 @@ mod tests {
         // Backdate last_activity so touch() has room to move it forward.
         state::with_state(mgr.repo_root(), None, |s| {
             let e = s.active_worktrees.get_mut(&handle.branch).unwrap();
-            e.last_activity = Some(chrono::Utc::now() - chrono::Duration::days(3));
+            e.last_activity = Some(timestamp::now() - chrono::Duration::days(3));
             Ok(())
         })
         .unwrap();
@@ -1894,7 +1895,7 @@ mod tests {
         let after = state::read_state(mgr.repo_root(), None).unwrap();
         let entry = after.active_worktrees.get(&handle.branch).unwrap();
         let la = entry.last_activity.unwrap();
-        assert!(chrono::Utc::now() - la < chrono::Duration::seconds(5));
+        assert!(timestamp::now() - la < chrono::Duration::seconds(5));
 
         mgr.delete(
             &handle,
@@ -1932,7 +1933,7 @@ mod tests {
                     branch: "abandoned-branch".to_string(),
                     base_commit: "a".repeat(40),
                     state: WorktreeState::Creating,
-                    created_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                    created_at: timestamp::now() - chrono::Duration::hours(1),
                     last_activity: None,
                     creator_pid: 99_999_999, // dead
                     creator_name: "test".to_string(),
@@ -1992,7 +1993,7 @@ mod tests {
         // Backdate + kill the creator so gc evicts.
         state::with_state(mgr.repo_root(), None, |s| {
             let entry = s.active_worktrees.get_mut(&handle.branch).unwrap();
-            entry.created_at = chrono::Utc::now() - chrono::Duration::days(30);
+            entry.created_at = timestamp::now() - chrono::Duration::days(30);
             entry.creator_pid = 99_999_999;
             Ok(())
         })
@@ -2027,7 +2028,7 @@ mod tests {
         // Backdate the lease so renewal produces an observable change.
         state::with_state(mgr.repo_root(), None, |s| {
             let lease = s.port_leases.get_mut("renew-branch").unwrap();
-            lease.expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
+            lease.expires_at = timestamp::now() + chrono::Duration::hours(1);
             Ok(())
         })
         .unwrap();
@@ -2056,7 +2057,7 @@ mod tests {
         // Backdate the lease past its expiry
         state::with_state(mgr.repo_root(), None, |s| {
             let lease = s.port_leases.get_mut("exp-branch").unwrap();
-            lease.expires_at = chrono::Utc::now() - chrono::Duration::hours(1);
+            lease.expires_at = timestamp::now() - chrono::Duration::hours(1);
             Ok(())
         })
         .unwrap();
@@ -2161,7 +2162,7 @@ mod tests {
         // Backdate the worktree but keep creator_pid = this process (alive).
         state::with_state(mgr.repo_root(), None, |s| {
             let entry = s.active_worktrees.get_mut(&handle.branch).unwrap();
-            entry.created_at = chrono::Utc::now() - chrono::Duration::days(30);
+            entry.created_at = timestamp::now() - chrono::Duration::days(30);
             assert_eq!(
                 entry.creator_pid,
                 std::process::id(),

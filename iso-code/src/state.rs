@@ -11,11 +11,11 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::WorktreeError;
+use crate::timestamp::{self, Timestamp};
 use crate::types::{PortLease, WorktreeState};
 
 // ── state.json v2 schema ─────────────────────────────────────────────────
@@ -26,7 +26,7 @@ use crate::types::{PortLease, WorktreeState};
 pub struct StateV2 {
     pub schema_version: u64,
     pub repo_id: String,
-    pub last_modified: DateTime<Utc>,
+    pub last_modified: Timestamp,
     #[serde(default)]
     pub active_worktrees: HashMap<String, ActiveWorktreeEntry>,
     #[serde(default)]
@@ -50,9 +50,9 @@ pub struct ActiveWorktreeEntry {
     pub branch: String,
     pub base_commit: String,
     pub state: WorktreeState,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     #[serde(default)]
-    pub last_activity: Option<DateTime<Utc>>,
+    pub last_activity: Option<Timestamp>,
     pub creator_pid: u32,
     #[serde(default)]
     pub creator_name: String,
@@ -81,11 +81,11 @@ pub struct StaleWorktreeEntry {
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default)]
-    pub last_activity: Option<DateTime<Utc>>,
-    pub evicted_at: DateTime<Utc>,
+    pub last_activity: Option<Timestamp>,
+    pub evicted_at: Timestamp,
     #[serde(default)]
     pub eviction_reason: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// Catch-all for forward compatibility.
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
@@ -135,7 +135,7 @@ fn default_stale_ttl() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct GcHistoryEntry {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(default)]
     pub removed: u32,
     #[serde(default)]
@@ -155,7 +155,7 @@ impl StateV2 {
         Self {
             schema_version: 2,
             repo_id,
-            last_modified: Utc::now(),
+            last_modified: timestamp::now(),
             active_worktrees: HashMap::new(),
             stale_worktrees: HashMap::new(),
             port_leases: HashMap::new(),
@@ -249,7 +249,7 @@ pub fn write_state(
     let tmp_path = dir.join("state.json.tmp");
 
     // Update last_modified timestamp
-    state.last_modified = Utc::now();
+    state.last_modified = timestamp::now();
 
     let json = serde_json::to_string_pretty(state).map_err(|e| WorktreeError::StateCorrupted {
         reason: format!("serialization failed: {e}"),
@@ -299,7 +299,7 @@ fn migrate_v1_to_v2(raw: Value) -> Result<StateV2, WorktreeError> {
         .unwrap_or("")
         .to_string();
 
-    let now = Utc::now();
+    let now = timestamp::now();
 
     // Convert v1 worktrees map to v2 active_worktrees
     let mut active_worktrees = HashMap::new();
@@ -438,8 +438,8 @@ mod tests {
                 branch: "feature-auth".to_string(),
                 base_commit: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2".to_string(),
                 state: WorktreeState::Active,
-                created_at: Utc::now(),
-                last_activity: Some(Utc::now()),
+                created_at: timestamp::now(),
+                last_activity: Some(timestamp::now()),
                 creator_pid: 12345,
                 creator_name: "test".to_string(),
                 session_uuid: "f7a3b9c1-2d4e-4f56-a789-0123456789ab".to_string(),
@@ -460,10 +460,10 @@ mod tests {
                 creator_name: "alice".to_string(),
                 session_uuid: "a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string(),
                 port: Some(3100),
-                last_activity: Some(Utc::now()),
-                evicted_at: Utc::now(),
+                last_activity: Some(timestamp::now()),
+                evicted_at: timestamp::now(),
                 eviction_reason: "auto-gc: inactive >7 days".to_string(),
-                expires_at: Utc::now(),
+                expires_at: timestamp::now(),
                 extra: HashMap::new(),
             },
         );
@@ -557,7 +557,7 @@ mod tests {
                 branch: "test-branch".to_string(),
                 base_commit: "abc123".to_string(),
                 state: WorktreeState::Active,
-                created_at: Utc::now(),
+                created_at: timestamp::now(),
                 last_activity: None,
                 creator_pid: std::process::id(),
                 creator_name: "test".to_string(),
@@ -691,7 +691,7 @@ mod tests {
                     branch: "branch-a".to_string(),
                     base_commit: "aaa".to_string(),
                     state: WorktreeState::Active,
-                    created_at: Utc::now(),
+                    created_at: timestamp::now(),
                     last_activity: None,
                     creator_pid: 1,
                     creator_name: "test".to_string(),
@@ -716,7 +716,7 @@ mod tests {
                     branch: "branch-b".to_string(),
                     base_commit: "bbb".to_string(),
                     state: WorktreeState::Active,
-                    created_at: Utc::now(),
+                    created_at: timestamp::now(),
                     last_activity: None,
                     creator_pid: 2,
                     creator_name: "test".to_string(),
@@ -758,7 +758,7 @@ mod tests {
     #[test]
     fn test_gc_history_entry_roundtrip() {
         let entry = GcHistoryEntry {
-            timestamp: Utc::now(),
+            timestamp: timestamp::now(),
             removed: 2,
             evicted: 1,
             freed_mb: 1500,
@@ -780,10 +780,10 @@ mod tests {
             creator_name: "bob".to_string(),
             session_uuid: "uuid-stale".to_string(),
             port: Some(3100),
-            last_activity: Some(Utc::now()),
-            evicted_at: Utc::now(),
+            last_activity: Some(timestamp::now()),
+            evicted_at: timestamp::now(),
             eviction_reason: "gc".to_string(),
-            expires_at: Utc::now(),
+            expires_at: timestamp::now(),
             extra: HashMap::new(),
         };
 

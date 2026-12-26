@@ -406,8 +406,8 @@ pub struct PortLease {
     pub branch: String,
     pub session_uuid: String,
     pub pid: u32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: crate::timestamp::Timestamp,
+    pub expires_at: crate::timestamp::Timestamp,
     /// "active" or "stale" (after worktree eviction, before TTL expiry).
     pub status: String,
 }

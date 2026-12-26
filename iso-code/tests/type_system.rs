@@ -161,8 +161,8 @@ fn port_lease_serde_roundtrip() {
         branch: "main".to_string(),
         session_uuid: "uuid-1".to_string(),
         pid: 999,
-        created_at: chrono::Utc::now(),
-        expires_at: chrono::Utc::now(),
+        created_at: iso_code::timestamp::now(),
+        expires_at: iso_code::timestamp::now(),
         status: "active".to_string(),
     };
     let json = serde_json::to_string(&lease).unwrap();

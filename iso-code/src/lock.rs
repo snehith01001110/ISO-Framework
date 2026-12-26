@@ -323,7 +323,7 @@ impl StateLock {
             start_time: process_start_time(),
             uuid: uuid.to_string(),
             hostname: hostname(),
-            acquired_at: chrono::Utc::now().to_rfc3339(),
+            acquired_at: crate::timestamp::now().to_rfc3339(),
         };
         let json = serde_json::to_string(&payload).unwrap_or_default();
         file.write_all(json.as_bytes())?;

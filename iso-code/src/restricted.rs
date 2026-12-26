@@ -68,7 +68,7 @@ mod tests {
             intent: stored,
             base_commit: "a".repeat(40),
         };
-        let now = chrono::Utc::now();
+        let now = crate::timestamp::now();
         crate::state::ActiveWorktreeEntry {
             path: intent.path.to_string_lossy().into_owned(),
             branch: intent.branch.clone(),
@@ -336,7 +336,7 @@ mod tests {
             branch: owner.intent.branch.clone(),
             base_commit: owner.base_commit.clone(),
             state: crate::types::WorktreeState::Locked,
-            created_at: chrono::Utc::now(),
+            created_at: crate::timestamp::now(),
             last_activity: None,
             creator_pid: std::process::id(),
             creator_name: "owned fixture".into(),
@@ -1172,7 +1172,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        state.last_modified = chrono::Utc::now();
+        state.last_modified = crate::timestamp::now();
         let bytes = serde_json::to_vec_pretty(&state).map_err(|e| invalid(e.to_string()))?;
         if bytes.len() > STATE_LIMIT {
             return Err(invalid("Updated ISO state exceeds restricted limit"));

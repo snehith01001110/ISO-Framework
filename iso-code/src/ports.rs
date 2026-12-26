@@ -8,7 +8,10 @@
 use sha2::{Digest, Sha256};
 
 use crate::error::WorktreeError;
+use crate::timestamp::{self, Timestamp};
 use crate::types::PortLease;
+
+const LEASE_SECONDS: i64 = 8 * 3600;
 
 /// Compute the preferred port for a branch within a port range.
 ///
@@ -29,7 +32,7 @@ pub fn compute_preferred_port(
 }
 
 /// Check if a port lease is expired.
-pub fn is_lease_expired(lease: &PortLease, now: chrono::DateTime<chrono::Utc>) -> bool {
+pub fn is_lease_expired(lease: &PortLease, now: Timestamp) -> bool {
     lease.expires_at <= now
 }
 
@@ -49,7 +52,7 @@ pub fn allocate_port(
         return Err(WorktreeError::RateLimitExceeded { current: 0, max: 0 });
     }
 
-    let now = chrono::Utc::now();
+    let now = timestamp::now();
     let preferred = compute_preferred_port(repo_id, branch, port_range_start, port_range_end);
     let preferred_offset = preferred - port_range_start;
 
@@ -77,27 +80,27 @@ pub fn allocate_port(
 
 /// Build a PortLease with 8-hour TTL.
 pub fn make_lease(port: u16, branch: &str, session_uuid: &str, pid: u32) -> PortLease {
-    let now = chrono::Utc::now();
+    let now = timestamp::now();
     PortLease {
         port,
         branch: branch.to_string(),
         session_uuid: session_uuid.to_string(),
         pid,
         created_at: now,
-        expires_at: now + chrono::Duration::hours(8),
+        expires_at: timestamp::shift(now, LEASE_SECONDS),
         status: "active".to_string(),
     }
 }
 
 /// Renew a lease — extend expires_at by another 8 hours from now.
 pub fn renew_lease(lease: &mut PortLease) {
-    lease.expires_at = chrono::Utc::now() + chrono::Duration::hours(8);
+    lease.expires_at = timestamp::shift(timestamp::now(), LEASE_SECONDS);
 }
 
 /// Sweep expired leases from the map, returning how many were removed.
 pub fn sweep_expired_leases(
     leases: &mut std::collections::HashMap<String, PortLease>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: Timestamp,
 ) -> usize {
     let expired_keys: Vec<String> = leases
         .iter()
@@ -163,8 +166,8 @@ mod tests {
 
         let mut leases = HashMap::new();
         // Fill both ports
-        let now = chrono::Utc::now();
-        let expires = now + chrono::Duration::hours(8);
+        let now = timestamp::now();
+        let expires = timestamp::shift(now, LEASE_SECONDS);
         for port in start..end {
             leases.insert(
                 port.to_string(),
@@ -190,7 +193,7 @@ mod tests {
 
         // Expired lease on preferred port
         let mut leases = HashMap::new();
-        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        let past = timestamp::shift(timestamp::now(), -3600);
         leases.insert(
             "expired".to_string(),
             PortLease {
@@ -198,7 +201,7 @@ mod tests {
                 branch: "other".to_string(),
                 session_uuid: "uuid-exp".to_string(),
                 pid: 9999,
-                created_at: past - chrono::Duration::hours(8),
+                created_at: timestamp::shift(past, -LEASE_SECONDS),
                 expires_at: past,
                 status: "active".to_string(),
             },
@@ -232,8 +235,8 @@ mod tests {
     #[test]
     fn sweep_removes_expired_leases() {
         let mut leases = HashMap::new();
-        let past = chrono::Utc::now() - chrono::Duration::hours(1);
-        let future = chrono::Utc::now() + chrono::Duration::hours(7);
+        let past = timestamp::shift(timestamp::now(), -3600);
+        let future = timestamp::shift(timestamp::now(), 7 * 3600);
 
         leases.insert(
             "expired".to_string(),
@@ -242,7 +245,7 @@ mod tests {
                 branch: "old".to_string(),
                 session_uuid: "u1".to_string(),
                 pid: 1,
-                created_at: past - chrono::Duration::hours(8),
+                created_at: timestamp::shift(past, -LEASE_SECONDS),
                 expires_at: past,
                 status: "active".to_string(),
             },
@@ -254,13 +257,13 @@ mod tests {
                 branch: "new".to_string(),
                 session_uuid: "u2".to_string(),
                 pid: 2,
-                created_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                created_at: timestamp::shift(timestamp::now(), -3600),
                 expires_at: future,
                 status: "active".to_string(),
             },
         );
 
-        let removed = sweep_expired_leases(&mut leases, chrono::Utc::now());
+        let removed = sweep_expired_leases(&mut leases, timestamp::now());
         assert_eq!(removed, 1);
         assert!(!leases.contains_key("expired"));
         assert!(leases.contains_key("active"));
