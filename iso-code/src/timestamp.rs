@@ -26,6 +26,9 @@ mod utc {
 
     const DAY: i64 = 86_400;
     const BILLION: u32 = 1_000_000_000;
+    // Keep dates within the range the default lifecycle reader can reopen.
+    const MIN_SECONDS: i64 = days_since_epoch(-262_143, 1, 1) * DAY;
+    const MAX_SECONDS: i64 = days_since_epoch(262_142, 12, 31) * DAY + DAY - 1;
 
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     pub struct Timestamp {
@@ -52,7 +55,10 @@ mod utc {
 
     pub(crate) fn shift(at: Timestamp, seconds: i64) -> Timestamp {
         Timestamp {
-            seconds: at.seconds + seconds,
+            seconds: at
+                .seconds
+                .saturating_add(seconds)
+                .clamp(MIN_SECONDS, MAX_SECONDS),
             ..at
         }
     }
@@ -83,58 +89,55 @@ mod utc {
         }
 
         fn parse(input: &str) -> Option<Self> {
-            if !input.is_ascii() {
+            let mut rest = input.trim_start();
+            let year = if rest.starts_with(['+', '-']) {
+                let negative = rest.starts_with('-');
+                rest = &rest[1..];
+                let year = number(&mut rest, 1, usize::MAX)?;
+                if negative {
+                    -year
+                } else {
+                    year
+                }
+            } else {
+                number(&mut rest, 1, 4)?
+            };
+            if !(-262_143..=262_142).contains(&year) {
                 return None;
             }
-            let (date, time) = input.split_once(['T', 't', ' '])?;
-            let year_end = date.get(1..)?.find('-')? + 1;
-            let year = i64::from(date[..year_end].parse::<i32>().ok()?);
-            let (month, day) = date[year_end + 1..].split_once('-')?;
-            let (month, day) = (pair(month)?, pair(day)?);
+            rest = rest.trim_start().strip_prefix('-')?.trim_start();
+            let month = number(&mut rest, 1, 2)?;
+            rest = rest.trim_start().strip_prefix('-')?.trim_start();
+            let day = number(&mut rest, 1, 2)?;
             let days = days_since_epoch(year, month, day);
             if civil_date(days) != (year, month, day) {
                 return None;
             }
 
-            let (clock, offset) = if let Some(clock) = time.strip_suffix(['Z', 'z']) {
-                (clock, 0)
-            } else {
-                let (clock, zone) = time.split_at(time.find(['+', '-'])?);
-                let (hours, minutes) = zone[1..].split_once(':')?;
-                let (hours, minutes) = (pair(hours)?, pair(minutes)?);
-                if hours >= 24 || minutes >= 60 {
-                    return None;
-                }
-                let offset = hours * 3600 + minutes * 60;
-                (
-                    clock,
-                    if zone.starts_with('-') {
-                        -offset
-                    } else {
-                        offset
-                    },
-                )
-            };
-            let (clock, fraction) = match clock.split_once('.') {
-                Some((_, "")) => return None,
-                Some(parts) => parts,
-                None => (clock, ""),
-            };
-            let (hour, rest) = clock.split_once(':')?;
-            let (minute, second) = rest.split_once(':')?;
-            let (hour, minute, second) = (pair(hour)?, pair(minute)?, pair(second)?);
-            if hour >= 24
-                || minute >= 60
-                || second > 60
-                || !fraction.bytes().all(|b| b.is_ascii_digit())
-            {
+            rest = rest.strip_prefix(['T', 't', ' '])?.trim_start();
+            let hour = number(&mut rest, 1, 2)?;
+            rest = rest.trim_start().strip_prefix(':')?.trim_start();
+            let minute = number(&mut rest, 1, 2)?;
+            rest = rest.trim_start().strip_prefix(':')?.trim_start();
+            let second = number(&mut rest, 1, 2)?;
+            if hour >= 24 || minute >= 60 || second > 60 {
                 return None;
             }
-            let digits = fraction.len().min(9);
-            let nanos =
-                fraction[..digits].parse::<u32>().unwrap_or(0) * 10u32.pow((9 - digits) as u32);
+            let nanos = if let Some(fraction) = rest.strip_prefix('.') {
+                let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
+                let digits = length.min(9);
+                let value = fraction[..digits].parse::<u32>().ok()?;
+                rest = &fraction[length..];
+                value * 10u32.pow((9 - digits) as u32)
+            } else {
+                0
+            };
+            let seconds = days * DAY + hour * 3600 + minute * 60 + second.min(59) - offset(rest)?;
+            if !(MIN_SECONDS..=MAX_SECONDS).contains(&seconds) {
+                return None;
+            }
             Some(Self {
-                seconds: days * DAY + hour * 3600 + minute * 60 + second.min(59) - offset,
+                seconds,
                 nanos: nanos + u32::from(second == 60) * BILLION,
             })
         }
@@ -154,17 +157,43 @@ mod utc {
         }
     }
 
-    fn pair(text: &str) -> Option<i64> {
-        if text.len() != 2 || !text.bytes().all(|b| b.is_ascii_digit()) {
+    fn number(input: &mut &str, min: usize, max: usize) -> Option<i64> {
+        let digits = input
+            .bytes()
+            .take(max)
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if digits < min {
             return None;
         }
-        text.parse().ok()
+        let (value, rest) = input.split_at(digits);
+        *input = rest;
+        value.parse().ok()
+    }
+
+    fn offset(zone: &str) -> Option<i64> {
+        let zone = zone.trim();
+        if zone.eq_ignore_ascii_case("z") || zone.eq_ignore_ascii_case("utc") {
+            return Some(0);
+        }
+        let (sign, mut rest) = match zone.chars().next()? {
+            '+' => (1, &zone[1..]),
+            '-' => (-1, &zone[1..]),
+            '−' => (-1, &zone['−'.len_utf8()..]),
+            _ => return None,
+        };
+        let hours = number(&mut rest, 2, 2)?;
+        rest = rest
+            .trim_start_matches(|character: char| character == ':' || character.is_whitespace());
+        let minutes = number(&mut rest, 2, 2)?;
+        (rest.is_empty() && hours < 24 && minutes < 60)
+            .then_some(sign * (hours * 3600 + minutes * 60))
     }
 
     // A Gregorian era is 400 years (146,097 days). Counting from March puts
     // leap day last in the year, so the leap rules require no month table.
-    fn days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
-        let year = year - i64::from(month <= 2);
+    const fn days_since_epoch(year: i64, month: i64, day: i64) -> i64 {
+        let year = year - if month <= 2 { 1 } else { 0 };
         let era = year.div_euclid(400);
         let year_in_era = year.rem_euclid(400);
         let march_month = if month > 2 { month - 3 } else { month + 9 };
@@ -235,5 +264,33 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn decoder_matches_chrono_on_relaxed_forms_and_date_bounds() {
+        for text in [
+            "2026-12-25T00:00:00+0000",
+            "2026-12-25 00:00:00 UTC",
+            "2012-  12-12T12:  12:12Z",
+            "  2026-2-1t 0 : 0 : 0.123456789123 −05 30 ",
+            "2026-02-29T00:00:00Z",
+            "+262142-12-31T23:59:59.999999999Z",
+            "-262143-01-01T00:00:00Z",
+            "+262143-01-01T00:00:00Z",
+            "-262144-12-31T23:59:59Z",
+            "+300000-01-01T00:00:00Z",
+            "-262143-01-01T00:00:00+01:00",
+        ] {
+            let json = serde_json::json!(text);
+            let legacy = serde_json::from_value::<chrono::DateTime<Utc>>(json.clone());
+            let owned = serde_json::from_value::<Timestamp>(json);
+            assert_eq!(legacy.is_ok(), owned.is_ok(), "{text}");
+            if let (Ok(legacy), Ok(owned)) = (legacy, owned) {
+                assert_eq!(legacy.to_rfc3339(), owned.to_rfc3339(), "{text}");
+            }
+        }
+        let latest: Timestamp =
+            serde_json::from_value(serde_json::json!("+262142-12-31T23:59:59Z")).unwrap();
+        assert_eq!(shift(latest, 3600), latest);
     }
 }
