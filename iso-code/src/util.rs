@@ -5,6 +5,11 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+pub(crate) use dunce::canonicalize;
+#[cfg(not(windows))]
+pub(crate) use std::fs::canonicalize;
+
 /// Sum the real on-disk size of every file under `roots`, skipping any `.git/`
 /// subtree. Hardlinks are deduplicated per-walk by `(dev, ino)` on Unix.
 /// Silently ignores missing roots so callers don't have to pre-filter.
@@ -48,10 +53,48 @@ pub fn dir_size_skipping_git<'a, I: IntoIterator<Item = &'a Path>>(roots: I) -> 
 }
 
 /// Return the total capacity in bytes of the filesystem hosting `path`.
-/// Picks the disk with the longest matching mount-point prefix. Returns
-/// `None` when the capacity cannot be determined (e.g. unsupported platform
-/// or path outside any known mount), so callers can skip the check.
+/// Returns `None` when the filesystem cannot be queried.
 pub fn filesystem_capacity_bytes(path: &Path) -> Option<u64> {
+    filesystem_space(path).map(|space| space.total)
+}
+
+pub(crate) struct FilesystemSpace {
+    pub(crate) total: u64,
+    pub(crate) available: u64,
+}
+
+#[cfg(unix)]
+pub(crate) fn filesystem_space(path: &Path) -> Option<FilesystemSpace> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+
+    // A prospective worktree may not have a parent directory yet. Its nearest
+    // existing ancestor is on the filesystem that Git will create it on.
+    let probe = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .or_else(|| path.is_relative().then(|| Path::new(".")))?;
+    let probe = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: probe is NUL-terminated and statvfs initializes stats on success.
+    if unsafe { libc::statvfs(probe.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let stats = unsafe { stats.assume_init() };
+    let block_size = if stats.f_frsize == 0 {
+        stats.f_bsize
+    } else {
+        stats.f_frsize
+    };
+    let bytes =
+        |blocks| u64::try_from(u128::from(blocks) * u128::from(block_size)).unwrap_or(u64::MAX);
+    Some(FilesystemSpace {
+        total: bytes(stats.f_blocks),
+        available: bytes(stats.f_bavail),
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn filesystem_space(path: &Path) -> Option<FilesystemSpace> {
     use sysinfo::Disks;
 
     let probe = if path.exists() {
@@ -71,7 +114,10 @@ pub fn filesystem_capacity_bytes(path: &Path) -> Option<u64> {
             }
         }
     }
-    best.map(|(d, _)| d.total_space())
+    best.map(|(disk, _)| FilesystemSpace {
+        total: disk.total_space(),
+        available: disk.available_space(),
+    })
 }
 
 #[cfg(test)]
@@ -111,5 +157,15 @@ mod tests {
     fn filesystem_capacity_is_some_for_tmp() {
         let cap = filesystem_capacity_bytes(std::env::temp_dir().as_path());
         assert!(cap.is_some_and(|c| c > 0), "expected positive capacity");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_of_a_prospective_worktree_uses_its_existing_ancestor() {
+        let dir = TempDir::new().unwrap();
+        let existing = filesystem_space(dir.path()).unwrap();
+        let prospective = filesystem_space(&dir.path().join("uncreated/worktree")).unwrap();
+        assert_eq!(existing.total, prospective.total);
+        assert!(prospective.available <= prospective.total);
     }
 }

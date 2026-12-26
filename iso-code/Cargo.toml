@@ -22,23 +22,27 @@ conflict-detection = []
 windows = ["junction"]
 
 [dependencies]
-fd-lock = "4"
-sysinfo = "0.37"
 uuid = { version = "1", features = ["v4"] }
 reflink-copy = "0.1"
 junction = { version = "1", optional = true }
 jwalk = "0.8"
 filesize = "0.2"
-dunce = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
-rand = "0.8"
 sha2 = "0.10"
 libc = "0.2.185"
 
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+fd-lock = "4"
+
+[target.'cfg(not(unix))'.dependencies]
+sysinfo = "0.37"
+
 [dev-dependencies]
+dunce = "1"
 tempfile = "3.27.0"
 proptest = "1"
 assert_matches = "1"

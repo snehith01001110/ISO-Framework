@@ -89,7 +89,7 @@ impl Manager {
     ) -> Result<Self, WorktreeError> {
         // Validate git, canonicalize the repo root, and probe capabilities.
         let capabilities = git::detect_git_version()?;
-        let repo_root = dunce::canonicalize(repo_root.as_ref()).map_err(WorktreeError::Io)?;
+        let repo_root = crate::util::canonicalize(repo_root.as_ref()).map_err(WorktreeError::Io)?;
 
         state::ensure_state_dir(&repo_root, config.home_override.as_deref())?;
 
@@ -635,7 +635,7 @@ impl Manager {
             WorktreeState::Active
         };
 
-        let canon_path = dunce::canonicalize(&target_path).unwrap_or(target_path);
+        let canon_path = crate::util::canonicalize(&target_path).unwrap_or(target_path);
 
         #[cfg(unix)]
         if let Some(owner) = &self.owner_intent {
@@ -720,7 +720,7 @@ impl Manager {
         path: impl AsRef<Path>,
         options: AttachOptions,
     ) -> Result<WorktreeHandle, WorktreeError> {
-        let target_path = dunce::canonicalize(path.as_ref()).map_err(WorktreeError::Io)?;
+        let target_path = crate::util::canonicalize(path.as_ref()).map_err(WorktreeError::Io)?;
 
         // Verify worktree exists in git's registry
         let worktrees = self.list()?;
@@ -728,7 +728,7 @@ impl Manager {
             .iter()
             .find(|wt| {
                 // Compare canonicalized paths to handle symlinks/relative paths
-                dunce::canonicalize(&wt.path)
+                crate::util::canonicalize(&wt.path)
                     .map(|p| p == target_path)
                     .unwrap_or(false)
             })
@@ -1108,12 +1108,12 @@ impl Manager {
                     let key: Option<String> = match branch_hint {
                         Some(b) if s.active_worktrees.contains_key(b) => Some(b.to_string()),
                         _ => {
-                            let canon_target = dunce::canonicalize(path).ok();
+                            let canon_target = crate::util::canonicalize(path).ok();
                             s.active_worktrees
                                 .iter()
                                 .find(|(_, v)| {
                                     let v_path = std::path::Path::new(&v.path);
-                                    let canon_entry = dunce::canonicalize(v_path).ok();
+                                    let canon_entry = crate::util::canonicalize(v_path).ok();
                                     match (&canon_target, &canon_entry) {
                                         (Some(a), Some(b)) => a == b,
                                         _ => v.path == path.to_string_lossy(),
@@ -1584,7 +1584,7 @@ mod tests {
         // Verify it appears in list
         let list = mgr.list().unwrap();
         assert!(list.iter().any(|wt| {
-            dunce::canonicalize(&wt.path).ok() == dunce::canonicalize(&wt_path).ok()
+            crate::util::canonicalize(&wt.path).ok() == crate::util::canonicalize(&wt_path).ok()
         }));
 
         // Clean up
@@ -1647,8 +1647,8 @@ mod tests {
         assert_eq!(handle1.branch, handle2.branch);
         assert_eq!(handle1.base_commit, handle2.base_commit);
         assert_eq!(
-            dunce::canonicalize(&handle1.path).unwrap(),
-            dunce::canonicalize(&handle2.path).unwrap()
+            crate::util::canonicalize(&handle1.path).unwrap(),
+            crate::util::canonicalize(&handle2.path).unwrap()
         );
 
         // Clean up
@@ -1850,11 +1850,11 @@ mod tests {
             })
             .unwrap();
 
-        let canon_wt = dunce::canonicalize(&wt_path).unwrap();
+        let canon_wt = crate::util::canonicalize(&wt_path).unwrap();
         let is_evicted = report
             .evicted
             .iter()
-            .any(|p| dunce::canonicalize(p).ok().as_deref() == Some(&canon_wt));
+            .any(|p| crate::util::canonicalize(p).ok().as_deref() == Some(&canon_wt));
         assert!(
             is_evicted,
             "Old worktree with dead creator_pid must be evicted by gc(), got evicted={:?}",
@@ -2179,11 +2179,11 @@ mod tests {
             })
             .unwrap();
 
-        let canon_wt = dunce::canonicalize(&wt_path).unwrap();
+        let canon_wt = crate::util::canonicalize(&wt_path).unwrap();
         let is_evicted = report
             .evicted
             .iter()
-            .any(|p| dunce::canonicalize(p).ok().as_deref() == Some(&canon_wt));
+            .any(|p| crate::util::canonicalize(p).ok().as_deref() == Some(&canon_wt));
         assert!(
             !is_evicted,
             "Worktree with live creator_pid must NOT be evicted, got evicted={:?}",
@@ -2282,7 +2282,7 @@ mod tests {
             "ISO_CODE_PORT must be populated when a port was leased"
         );
         // Path equality after canonicalization (symlink-resolved repo root).
-        let canon_repo = dunce::canonicalize(repo.path()).unwrap();
+        let canon_repo = crate::util::canonicalize(repo.path()).unwrap();
         assert_eq!(std::path::PathBuf::from(&seen["ISO_CODE_REPO"]), canon_repo,);
 
         let _ = mgr.delete(

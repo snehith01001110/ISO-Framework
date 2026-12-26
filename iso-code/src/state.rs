@@ -171,7 +171,7 @@ impl StateV2 {
 /// Compute the repo_id: sha256 hex of the absolute canonicalized repo path.
 pub fn compute_repo_id(repo_root: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let canonical = dunce::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical = crate::util::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let mut hasher = Sha256::new();
     hasher.update(canonical.to_string_lossy().as_bytes());
     format!("{:x}", hasher.finalize())

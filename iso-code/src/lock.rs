@@ -1,7 +1,7 @@
 //! Hardened locking protocol for state.json.
 //!
-//! Uses fd-lock with four-factor stale detection and full-jitter exponential
-//! backoff. The lock is scoped strictly around state.json read-modify-write
+//! Uses OS file locks with full-jitter exponential backoff. The lock is scoped
+//! strictly around state.json read-modify-write
 //! sequences; it must never be held across `git worktree add` or any other
 //! long-running operation.
 
@@ -140,7 +140,7 @@ impl StateLock {
                     let cap_ms: u64 = 2000;
                     let base_ms = 10u64.saturating_mul(1u64 << attempt);
                     let max_sleep = cap_ms.min(base_ms);
-                    let sleep_ms = rand::random::<u64>() % (max_sleep + 1);
+                    let sleep_ms = uuid::Uuid::new_v4().as_u64_pair().1 % (max_sleep + 1);
                     std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                 }
                 Err(error) => return Err(error),

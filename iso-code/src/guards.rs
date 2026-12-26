@@ -31,37 +31,10 @@ pub(crate) fn check_branch_not_checked_out(
 }
 
 /// Guard 2: Minimum free disk space.
-/// Uses sysinfo disk info on the target path's mount point.
+/// Asks the operating system for the target filesystem's available space.
 pub(crate) fn check_disk_space(target_path: &Path, required_mb: u64) -> Result<(), WorktreeError> {
-    // Use sysinfo to check available disk space
-    use sysinfo::Disks;
-
-    let check_path = if target_path.exists() {
-        target_path.to_path_buf()
-    } else {
-        // If target doesn't exist yet, check parent
-        target_path.parent().unwrap_or(Path::new("/")).to_path_buf()
-    };
-
-    let disks = Disks::new_with_refreshed_list();
-
-    // Find the disk containing the path by longest mount point prefix match
-    let mut best_match: Option<&sysinfo::Disk> = None;
-    let mut best_len = 0;
-
-    for disk in disks.list() {
-        let mount = disk.mount_point();
-        if check_path.starts_with(mount) {
-            let len = mount.as_os_str().len();
-            if len > best_len {
-                best_len = len;
-                best_match = Some(disk);
-            }
-        }
-    }
-
-    if let Some(disk) = best_match {
-        let available_mb = disk.available_space() / (1024 * 1024);
+    if let Some(space) = crate::util::filesystem_space(target_path) {
+        let available_mb = space.available / (1024 * 1024);
         if available_mb < required_mb {
             return Err(WorktreeError::DiskSpaceLow {
                 available_mb,
@@ -92,7 +65,7 @@ pub(crate) fn check_path_not_exists(path: &Path) -> Result<(), WorktreeError> {
 
 /// Reject targets that nest inside an existing worktree (or would contain one).
 ///
-/// Uses `dunce::canonicalize` and [`Path::starts_with`] so the comparison is
+/// Uses canonical paths and [`Path::starts_with`] so the comparison is
 /// bounded by full path components rather than raw string prefixes. The
 /// primary worktree (repo root) is excluded because every new worktree is by
 /// definition "inside" it.
@@ -105,9 +78,9 @@ pub(crate) fn check_not_nested_worktree(
     // will fail. Instead, canonicalize the nearest existing ancestor and re-append
     // the remaining components to get a reliable absolute path for starts_with checks.
     let canon_candidate = if candidate.exists() {
-        dunce::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
+        crate::util::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf())
     } else if let Some(parent) = candidate.parent() {
-        let canon_parent = dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let canon_parent = crate::util::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
         if let Some(file_name) = candidate.file_name() {
             canon_parent.join(file_name)
         } else {
@@ -117,10 +90,10 @@ pub(crate) fn check_not_nested_worktree(
         candidate.to_path_buf()
     };
 
-    let canon_repo = dunce::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_repo = crate::util::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
 
     for wt in existing {
-        let canon_existing = dunce::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+        let canon_existing = crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
 
         // Skip the primary worktree (the repo root itself). The primary worktree is
         // always at the repo root and all worktree paths are naturally "inside" it.
@@ -408,12 +381,12 @@ pub(crate) fn run_pre_create_guards(
     // Locked worktrees absolutely count (they hold resources and can't be
     // evicted by gc). Orphaned/Broken/Deleted are about to be reaped or are
     // already gone, so they don't block new creation.
-    let canon_repo = dunce::canonicalize(args.repo).unwrap_or_else(|_| args.repo.to_path_buf());
+    let canon_repo = crate::util::canonicalize(args.repo).unwrap_or_else(|_| args.repo.to_path_buf());
     let active_count = args
         .existing_worktrees
         .iter()
         .filter(|wt| {
-            let canon_path = dunce::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
+            let canon_path = crate::util::canonicalize(&wt.path).unwrap_or_else(|_| wt.path.clone());
             canon_path != canon_repo
                 && !matches!(
                     wt.state,
@@ -475,8 +448,8 @@ pub(crate) fn run_pre_create_guards(
 /// in a directory that no longer exists.
 pub(crate) fn check_not_cwd(path: &Path) -> Result<(), WorktreeError> {
     if let Ok(cwd) = std::env::current_dir() {
-        let canon_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let canon_cwd = dunce::canonicalize(&cwd).unwrap_or(cwd);
+        let canon_path = crate::util::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canon_cwd = crate::util::canonicalize(&cwd).unwrap_or(cwd);
         // Block if path IS the CWD, or if CWD is inside the path (path is a parent of CWD).
         if canon_cwd.starts_with(&canon_path) {
             return Err(WorktreeError::CannotDeleteCwd);
@@ -754,7 +727,7 @@ mod tests {
     #[test]
     fn test_check_not_nested_candidate_inside_existing() {
         // Use a real existing directory as the "existing worktree"
-        let base = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let base = crate::util::canonicalize(std::env::temp_dir()).unwrap();
         let existing = vec![WorktreeHandle::new(
             base.clone(),
             "main".to_string(),
